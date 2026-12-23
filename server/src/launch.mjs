@@ -294,7 +294,7 @@ export async function open(project, said) {
       await Promise.race([fetching, sleep(30000)]);
       if (noNode) notes.push(`The chat beside Kdenlive needs Node.js, and it could not be downloaded (${noNode}). Ask the user to install it from https://nodejs.org; after that the chat works without another step. Until then you can work in Kdenlive from here.`);
     }
-    return { info: c.info, notes };
+    return { info: c.info, inst: c.inst, notes };
   } finally {
     c.close();
   }

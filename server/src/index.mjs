@@ -262,13 +262,18 @@ async function graphicTool(a, me) {
 
 async function kdenliveTool(a, me) {
   if (a.do === 'open') {
-    const { info, notes } = await open(a.path, a.brief);
+    const { info, inst, notes } = await open(a.path, a.brief);
     seen = null;
+    const beside = OWN || (await crew.present(inst));
     return [
       `Kdenlive ${info.kdenlive} is open with Claude ${info.enabled ? 'on' : 'off'}: ${info.window}`,
       ...notes,
       info.dialog ? dialogText(info.dialog) : '',
-      OWN ? '' : 'This chat goes on in the Claude panel at the right side of Kdenlive: Claude knows it there, sees the timeline with every message, and has helpers. Tell the user that in one sentence. Then do what else they asked for, if anything.',
+      !beside
+        ? 'The Claude panel is not in this Kdenlive, because it was started before the extension was updated. Ask the user to save, close Kdenlive and ask you to open it again; then the chat is at its right side. Until then you can work in it from here.'
+        : OWN
+          ? ''
+          : 'This chat goes on in the Claude panel at the right side of Kdenlive: Claude knows it there, sees the timeline with every message, and has helpers. Tell the user that in one sentence. Then do what else they asked for, if anything.',
     ].filter(Boolean).join('\n');
   }
   if (a.do === 'render_status') return renderStatus();
