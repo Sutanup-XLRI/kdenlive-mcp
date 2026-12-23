@@ -8,6 +8,8 @@ let sock = null;
 let alive = false;
 let tried = { pipe: '', at: 0 };
 let hear = () => {};
+const waiting = new Map();
+let asked = 0;
 
 /** Join the Kdenlive that is being worked in. Takes a moment the first time, nothing after that. */
 export function join(inst) {
@@ -27,6 +29,7 @@ export function join(inst) {
         try {
           const m = JSON.parse(buf.slice(0, n));
           if (m.panel && s === sock) alive = true;
+          else if (m.reply) waiting.get(m.reply)?.(m);
           else hear(m);
         } catch {
           /* only for show */
@@ -36,7 +39,10 @@ export function join(inst) {
     });
     s.on('error', () => {});
     s.on('close', () => {
-      if (s === sock) alive = false;
+      if (s === sock) {
+        alive = false;
+        for (const f of waiting.values()) f(null);
+      }
       done();
     });
     setTimeout(done, 400).unref();
@@ -50,6 +56,22 @@ export const onNews = (f) => (hear = f);
 const tell = (o) => alive && sock.write(JSON.stringify(o) + '\n');
 export const answer = (id, o) => tell({ do: 'answer', id, ...o });
 
+/** Something only the part inside Kdenlive can do. Answers null if it is not there or takes too long. */
+export function ask(o, ms) {
+  return new Promise((done) => {
+    if (!alive) return done(null);
+    const id = ++asked;
+    const end = (m) => {
+      clearTimeout(t);
+      waiting.delete(id);
+      done(m);
+    };
+    const t = setTimeout(() => end(null), ms);
+    waiting.set(id, end);
+    tell({ ...o, id });
+  });
+}
+
 /** What one agent shows of itself during one call. */
 export function as(who, call) {
   const me = { who: who || '', ...(call ? { call } : {}) };
@@ -61,6 +83,8 @@ export function as(who, call) {
     // Something was done there just now.
     click: (at, say) => tell({ do: 'click', ...me, at, say }),
     say: (say, progress) => tell({ do: 'say', ...me, say, progress }),
+    // Use Kdenlive's window by hand, see window.mjs.
+    use: (o, ms) => ask({ do: 'hands', ...me, ...o }, ms),
     // A clip that is still being made.
     ghost: (key, news) => tell({ do: 'ghost', ...me, key, ...news }),
     unghost(...keys) {

@@ -73,9 +73,11 @@ struct Where
     int from{-1};  // frames
     int to{-1};
     QString part; // "monitor", "bin", "chat"
+    QPointer<QWidget> widget; // anything else in the window, and where in it
+    QPoint spot;
 
-    bool any() const { return !clips.isEmpty() || from >= 0 || !part.isEmpty(); }
-    bool onTimeline() const { return part.isEmpty() && any(); }
+    bool any() const { return !clips.isEmpty() || from >= 0 || !part.isEmpty() || widget; }
+    bool onTimeline() const { return part.isEmpty() && !widget && any(); }
 
     static Where read(const QJsonObject &o)
     {
@@ -781,6 +783,8 @@ public:
     std::function<QPoint(const QString &who)> chatSpot; // on the screen
     std::function<void(const QString &call, const QString &who, const QJsonObject &news)> told;
     std::function<void(const QString &key, const QPixmap &picture)> pictured;
+    // Set by the hands, which work everywhere but on the timeline.
+    std::function<void(QLocalSocket *from, const QString &who, const QJsonObject &ask)> hands;
 
     explicit Crew(QMainWindow *window)
         : QObject(window)
@@ -833,6 +837,28 @@ public:
         p->mood(Pointer::Working);
         p->say(what);
         wake();
+    }
+
+    // To a button, a field, anything in one of Kdenlive's windows.
+    void touch(const QString &who, QWidget *w, const QPoint &at, const QString &what, int longest = 240)
+    {
+        Where to;
+        to.widget = w;
+        to.spot = at;
+        Pointer *p = pointer(who);
+        p->mood(Pointer::Working);
+        if (!what.isEmpty()) {
+            p->say(what);
+        }
+        send(p, to, longest);
+    }
+
+    void press(const QString &who)
+    {
+        if (Pointer *p = find(who)) {
+            p->click();
+            wake();
+        }
     }
 
     void rest(const QString &who, const QString &what = QString())
@@ -888,8 +914,10 @@ public:
         case QEvent::MouseMove:
         case QEvent::Wheel:
         case QEvent::KeyPress:
-            m_touched.start();
-            m_scene.stay();
+            if (e->spontaneous()) { // by the user, not by a helper
+                m_touched.start();
+                m_scene.stay();
+            }
             break;
         default:
             break;
@@ -1032,6 +1060,12 @@ private:
             }
             *goal = p->window()->mapFromGlobal(c);
             return true;
+        } else if (w.part.isEmpty()) {
+            on = w.widget;
+            if (!on || !on->isVisible()) {
+                return false;
+            }
+            at = w.spot;
         } else {
             on = m_scene.part(w.part);
             if (!on) {
@@ -1184,6 +1218,14 @@ private:
         }
         if (what == s("answer")) {
             answered(o.value(s("id")).toInt(), o);
+            return;
+        }
+        if (what == s("hands")) {
+            Pointer *p = pointer(who);
+            p->guest = !own;
+            if (hands) {
+                hands(from, who, o);
+            }
             return;
         }
         if (o.contains(s("pace"))) {

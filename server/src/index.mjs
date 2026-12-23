@@ -18,6 +18,7 @@ import { backupOnce, describeBin, describeProject, projectInfo, projectName, res
 import { INSTRUCTIONS } from './prompts.mjs';
 import { letGo, roomFor } from './room.mjs';
 import { fmt, toFrames } from './time.mjs';
+import { WINDOW, useWindow } from './window.mjs';
 
 const VERSION = '1.1.0';
 
@@ -103,6 +104,7 @@ dialog {[button], [set:{field:value}]} – read or answer a dialog Kdenlive is s
     },
     annotations: { readOnlyHint: false, destructiveHint: true },
   },
+  WINDOW,
   {
     name: 'advanced',
     title: 'Use any Kdenlive command',
@@ -174,6 +176,7 @@ async function lookTool(a, me) {
   return withKdenlive(async (c) => {
     me.point({ part: 'monitor' }, a.at?.length ? `looking at ${a.at.slice(0, 3).join(', ')}${a.at.length > 3 ? '…' : ''}` : 'looking at the window');
     await crew.calm();
+    if ((a.window || !a.at?.length) && crew.watched()) return useWindow({ see: true, list: false }, me);
     if (a.window || !a.at?.length) {
       const r = await c.request('screenshot', { what: 'window', max_width: a.width ?? 1400 }, 20000);
       return [{ type: 'image', data: r.png ?? r.data, mimeType: 'image/png' }];
@@ -310,6 +313,14 @@ async function kdenliveTool(a, me) {
   }, { changes: ['save', 'undo', 'redo', 'import'].includes(a.do) });
 }
 
+async function windowTool(a, me) {
+  return withKdenlive(async (c) => {
+    await crew.calm();
+    if (a.do?.length && !c.info.dialog && projectName(c) !== 'Untitled') await safely(c);
+    return useWindow(a, me);
+  });
+}
+
 async function advancedTool(a) {
   return withKdenlive(async (c) => {
     if (a.do === 'describe') return JSON.stringify(await c.request('describe', { object: a.object }));
@@ -324,7 +335,7 @@ async function advancedTool(a) {
   }, { changes: ['call', 'action'].includes(a.do) });
 }
 
-const HANDLERS = { timeline: timelineTool, edit: editTool, look: lookTool, graphic: graphicTool, kdenlive: kdenliveTool, advanced: advancedTool };
+const HANDLERS = { timeline: timelineTool, edit: editTool, look: lookTool, graphic: graphicTool, kdenlive: kdenliveTool, window: windowTool, advanced: advancedTool };
 
 const server = new Server({ name: 'kdenlive', version: VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));

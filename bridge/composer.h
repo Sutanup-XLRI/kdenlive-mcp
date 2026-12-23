@@ -130,7 +130,7 @@ protected:
                 p.drawRoundedRect(row, 7, 7);
             }
             p.setPen(l.text);
-            const int w = qMin(fontMetrics().horizontalAdvance(m_items[i].name), row.width() * 6 / 10);
+            const int w = qMin(fontMetrics().horizontalAdvance(m_items[i].name) + 3, row.width() * 6 / 10);
             p.drawText(QRect(row.left() + 8, row.top(), w, RowHeight), Qt::AlignVCenter, fontMetrics().elidedText(m_items[i].name, Qt::ElideRight, w));
             p.setPen(l.faint);
             const int room = row.width() - w - 30;

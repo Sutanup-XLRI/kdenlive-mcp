@@ -12,6 +12,7 @@
 // written by the MCP server.
 
 #include "crew.h"
+#include "hands.h"
 
 #include "claude.h"
 #include "composer.h"
@@ -1953,6 +1954,7 @@ private:
         }
         m_poll.stop();
         m_crew = new Crew(w);
+        new Hands(m_crew);
         m_dock = new QDockWidget(s("Claude"), w);
         m_dock->setObjectName(s("claude_chat_dock"));
         m_dock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
@@ -1975,6 +1977,7 @@ private:
         for (QToolBar *b : bars) {
             if (b->objectName() == s("mainToolBar")) {
                 auto *t = new QToolButton(b);
+                t->setObjectName(s("claude_chat_toggle"));
                 t->setDefaultAction(show);
                 t->setToolButtonStyle(Qt::ToolButtonTextOnly);
                 t->setAutoRaise(true);
