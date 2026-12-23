@@ -788,8 +788,9 @@ protected:
         p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12);
 
         const int n = int(m_all.size());
+        const int fine = int(std::count_if(m_all.cbegin(), m_all.cend(), [](const One &o) { return o.state == Fine; }));
         const bool on = working();
-        const QString word = n == 1 ? QStringLiteral("1 helper") : QStringLiteral("%1 helpers").arg(n);
+        const QString word = (on || fine == n ? QString() : QStringLiteral("%1 of ").arg(fine)) + (n == 1 ? QStringLiteral("1 helper") : QStringLiteral("%1 helpers").arg(n));
         p.setPen(l.text);
         QFont bold = font();
         bold.setWeight(QFont::DemiBold);

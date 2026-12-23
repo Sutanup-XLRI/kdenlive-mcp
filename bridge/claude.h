@@ -147,9 +147,11 @@ public:
         p->deleteLater();
     }
 
-    void say(const QJsonArray &content)
+    // With an id Claude Code tells what becomes of the message (command_lifecycle).
+    void say(const QJsonArray &content, const QString &id)
     {
         write({{QStringLiteral("type"), QStringLiteral("user")},
+               {QStringLiteral("uuid"), id},
                {QStringLiteral("message"), QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), content}}},
                {QStringLiteral("parent_tool_use_id"), QJsonValue::Null},
                {QStringLiteral("session_id"), QString()}});

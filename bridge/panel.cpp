@@ -310,12 +310,17 @@ private:
     {
         QString text;
         QList<Thing> things;
+        QPointer<QWidget> bubble;
+        QString id{};
+        bool taken{false}; // Claude has begun with it
     };
     QList<Waiting> m_outbox;
     bool m_gathering{false};
     bool m_follow{true};
     bool m_busy{false};
     bool m_stopping{false};
+    bool m_running{false}; // Claude works on an answer at the moment
+    bool m_tells{false};   // this Claude Code reports what becomes of each message
     bool m_answered{false}; // this Claude has produced something
     QList<Waiting> m_unanswered; // sent, and no answer started yet: sent again if that fails
     QSet<QString> m_streamed;   // answers that were shown while they were written
@@ -333,6 +338,7 @@ private:
     QHash<QString, QString> m_keys;    // by an unfinished clip's key: the call that makes it
     QHash<QString, QPixmap> m_drawn;   // by the id of a call: how far its picture is
     QHash<QString, QPointer<QWidget>> m_questions; // by request id
+    QHash<QString, std::function<void(const QString &)>> m_inWords; // those that any words can answer
     QSet<QString> m_given;             // files the user sent along: Claude may read them
 
     // ---- the conversation on the screen
@@ -352,6 +358,7 @@ private:
         m_keys.clear();
         m_drawn.clear();
         m_questions.clear();
+        m_inWords.clear();
         m_partial.clear();
         m_writing.clear();
         m_reply = nullptr;
@@ -438,18 +445,19 @@ private:
         return add(c);
     }
 
-    void userSaid(const QString &text, const QList<Thing> &things)
+    QWidget *userSaid(const QString &text, const QList<Thing> &things)
     {
         ungreet();
         QList<QPair<QString, QPixmap>> shown;
         for (const Thing &t : things) {
             shown << qMakePair(t.name, t.picture);
         }
-        add(new Bubble(text, shown, page()));
+        QWidget *b = add(new Bubble(text, shown, page()));
         m_steps = nullptr;
         m_reply = nullptr;
         m_follow = true;
         m_scroll->verticalScrollBar()->setValue(m_scroll->verticalScrollBar()->maximum());
+        return b;
     }
 
     void replyPiece(const QString &text)
@@ -646,6 +654,7 @@ private:
         m_outbox.clear();
         m_unanswered.clear();
         m_gathering = false;
+        m_running = false;
         m_talked = true;
         m_answered = false;
         setBusy(false);
@@ -1005,6 +1014,12 @@ private:
             signedOut(); // the text stays, to send again
             return;
         }
+        if (!m_inWords.isEmpty() && things.isEmpty() && !text.startsWith(QLatin1Char('/'))) {
+            const auto answer = m_inWords.cbegin().value(); // it is about the question that is open
+            m_composer->empty();
+            answer(text);
+            return;
+        }
         if (!m_claude.running() && !begin(false)) {
             return;
         }
@@ -1013,13 +1028,13 @@ private:
         if (m_name.isEmpty()) {
             entitle(elide(text.isEmpty() ? things.first().name : text, 48));
         }
-        userSaid(text, things);
+        QWidget *bubble = userSaid(text, things);
         for (const Thing &t : things) {
             if (!t.path.isEmpty()) {
                 m_given << QDir::cleanPath(t.path);
             }
         }
-        m_outbox << Waiting{text, things};
+        m_outbox << Waiting{text, things, bubble};
         setBusy(true);
         deliver();
     }
@@ -1038,7 +1053,9 @@ private:
             if (m_outbox.isEmpty() || !m_claude.running()) {
                 return;
             }
-            const Waiting w = m_outbox.takeFirst();
+            Waiting w = m_outbox.takeFirst();
+            w.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            w.taken = false;
             m_unanswered << w;
             QJsonArray content;
             QStringList files;
@@ -1067,7 +1084,7 @@ private:
             if (!aside.trimmed().isEmpty()) {
                 content << QJsonObject{{s("type"), s("text")}, {s("text"), s("<kdenlive-now>\n") + aside.trimmed() + s("\n</kdenlive-now>")}};
             }
-            m_claude.say(content);
+            m_claude.say(content, w.id);
             deliver();
         };
         if (command || !m_crew) {
@@ -1114,7 +1131,11 @@ private:
             args << s("--resume") << m_session;
         }
         m_ready = false;
+        m_running = false;
+        m_stopping = false;
+        m_tells = false;
         m_answered = false;
+        m_unanswered.clear();
         m_streamed.clear();
         m_claude.start(exe, args, room());
         m_claude.ask({{s("subtype"), s("initialize")}}, [this](const QJsonObject &a, const QString &) { ready(a); });
@@ -1165,7 +1186,14 @@ private:
         for (const QString &id : m_questions.keys()) {
             decide(id, QJsonObject{{s("behavior"), s("deny")}, {s("message"), s("The user pressed Stop.")}, {s("interrupt"), true}});
         }
-        m_outbox.clear();
+        if (!m_running && m_unanswered.isEmpty()) { // Claude knows of nothing yet
+            m_outbox.clear();
+            closeAll(false);
+            setBusy(false);
+            add(new Rule(s("Stopped"), page()));
+            return;
+        }
+        // What the user wrote since then stays, and is what Claude goes on with.
         m_stopping = true;
         m_claude.ask({{s("subtype"), s("interrupt")}});
         status(s("Stopping…"));
@@ -1175,6 +1203,7 @@ private:
     void stopped(bool neverStarted, const QString &errors)
     {
         m_ready = false;
+        m_running = false;
         const bool waiting = m_busy;
         closeAll(false);
         setBusy(false);
@@ -1306,6 +1335,8 @@ private:
             }
         } else if (type == s("system")) {
             system(o);
+        } else if (type == s("command_lifecycle")) {
+            became(o.value(s("command_uuid")).toString(), o.value(s("state")).toString());
         } else if (type == s("control_request")) {
             asked(o);
         } else if (type == s("control_cancel_request")) {
@@ -1366,6 +1397,7 @@ private:
         const QString kind = e.value(s("type")).toString();
         const int at = e.value(s("index")).toInt();
         if (kind == s("message_start")) {
+            running();
             m_streamed << e.value(s("message")).toObject().value(s("id")).toString();
             m_writing.clear();
         } else if (kind == s("content_block_start")) {
@@ -1460,7 +1492,37 @@ private:
     void begun()
     {
         m_answered = true;
-        m_unanswered.clear();
+        settled();
+    }
+
+    void settled()
+    {
+        m_unanswered.removeIf([this](const Waiting &w) { return w.taken || !m_tells; });
+    }
+
+    // What became of a message: it waits while Claude is busy, is taken up, is done.
+    void became(const QString &id, const QString &state)
+    {
+        m_tells = true;
+        if (state == s("started")) {
+            running();
+            for (Waiting &w : m_unanswered) {
+                w.taken = w.taken || w.id == id;
+            }
+        } else if (state != s("queued")) {
+            const bool waited = m_unanswered.removeIf([&id](const Waiting &w) { return w.id == id; }) > 0;
+            if (waited && !m_running && m_unanswered.isEmpty() && m_outbox.isEmpty()) {
+                setBusy(false);
+            }
+        }
+    }
+
+    void running()
+    {
+        m_running = true;
+        if (!m_busy) {
+            setBusy(true);
+        }
     }
 
     // "Cuts: tighten the opening" is a helper called Cuts who tightens the opening.
@@ -1526,8 +1588,9 @@ private:
         if (tool == s("AskUserQuestion")) {
             return; // its card says it all
         }
-        if (m_steps && m_steps->has(id)) {
-            m_steps->rename(id, what.icon, what.text);
+        const auto known = std::find_if(m_groups.crbegin(), m_groups.crend(), [&id](const QPointer<Steps> &g) { return g && g->has(id); });
+        if (known != m_groups.crend()) {
+            (*known)->rename(id, what.icon, what.text);
         } else {
             steps()->add(id, what.icon, what.text);
             status(s("Working…"));
@@ -1578,7 +1641,7 @@ private:
         }
         if (m_helperNames.contains(id)) {
             if (m_helpers && m_helpers->has(id)) {
-                m_helpers->done(id, ok, report(text));
+                m_helpers->done(id, ok, !ok && m_stopping ? QString() : report(text)); // when stopped, its text is for Claude
                 if (!m_helpers->working()) {
                     status(s("Thinking…"));
                 }
@@ -1637,6 +1700,11 @@ private:
         for (const QString &id : m_questions.keys()) {
             withdraw(id);
         }
+        for (const QString &id : m_partial.keys()) {
+            draft(id, {{s("dropped"), true}}); // what was announced and never made; the rest has landed
+        }
+        m_partial.clear();
+        m_writing.clear();
         if (m_crew) {
             m_crew->finish();
         }
@@ -1650,7 +1718,8 @@ private:
         for (const QJsonValue &e : errors) {
             text += (text.isEmpty() ? QString() : s(" ")) + e.toString();
         }
-        const bool byUser = m_stopping;
+        const bool byUser = std::exchange(m_stopping, false);
+        m_running = false;
         if (bad && !byUser && lost(text)) {
             return;
         }
@@ -1662,13 +1731,17 @@ private:
         closeAll(!bad && !byUser);
         m_reply = nullptr;
         m_steps = nullptr;
-        m_unanswered.clear();
+        settled();
         m_helperNames.clear();
-        m_partial.clear();
-        const bool more = !m_outbox.isEmpty();
-        setBusy(more);
+        const QList<Waiting> next = m_unanswered + m_outbox;
+        setBusy(!next.isEmpty());
+        status(s("Thinking…"));
         if (byUser) {
-            add(new Rule(s("Stopped"), page()));
+            QWidget *rule = add(new Rule(s("Stopped"), page()));
+            if (!next.isEmpty() && next.first().bubble) { // it belongs before what is answered now
+                m_log->removeWidget(rule);
+                m_log->insertWidget(m_log->indexOf(next.first().bubble), rule);
+            }
         } else if (bad && !shown) {
             explain(text.trimmed());
         }
@@ -1772,6 +1845,7 @@ private:
         const auto questions = in.value(s("questions")).toArray();
         const int wanted = int(questions.size());
         const auto finish = [this, id, in, answers]() {
+            m_inWords.remove(id);
             QJsonObject said;
             for (auto it = answers->cbegin(); it != answers->cend(); ++it) {
                 said.insert(it.key(), it.value().join(s(", ")));
@@ -1783,6 +1857,7 @@ private:
             for (const QStringList &a : std::as_const(*answers)) {
                 words << a.join(s(", "));
             }
+            words.removeDuplicates(); // one sentence can answer all of them
             userSaid(words.join(QLatin1Char('\n')), {});
         };
         bool several = wanted > 1;
@@ -1824,10 +1899,29 @@ private:
         own->setPlaceholderText(s("Or write your own answer"));
         own->setFrame(false);
         c->column->addWidget(own);
-        const QString first = questions.first().toObject().value(s("question")).toString();
+        // Written words answer what has not been picked; with everything picked they are a remark.
+        const auto written = [=](const QString &text) {
+            QStringList open;
+            for (const QJsonValue &v : questions) {
+                const QString q = v.toObject().value(s("question")).toString();
+                if (answers->value(q).isEmpty()) {
+                    open << q;
+                }
+            }
+            for (const QString &q : std::as_const(open)) {
+                (*answers)[q] = QStringList{text};
+            }
+            if (open.isEmpty()) {
+                (*answers)[questions.last().toObject().value(s("question")).toString()] << text;
+            }
+        };
+        m_inWords.insert(id, [=](const QString &text) {
+            written(text);
+            finish();
+        });
         QObject::connect(own, &QLineEdit::returnPressed, this, [=]() {
             if (!own->text().trimmed().isEmpty()) {
-                (*answers)[first] = QStringList{own->text().trimmed()};
+                written(own->text().trimmed());
                 finish();
             }
         });
@@ -1836,7 +1930,7 @@ private:
             auto *go = new Pill(s("Send answers"), Pill::Solid, c);
             QObject::connect(go, &QAbstractButton::clicked, this, [=]() {
                 if (!own->text().trimmed().isEmpty()) {
-                    (*answers)[first] << own->text().trimmed();
+                    written(own->text().trimmed());
                 }
                 finish();
             });
@@ -1920,6 +2014,7 @@ private:
 
     void withdraw(const QString &id)
     {
+        m_inWords.remove(id);
         if (QWidget *f = m_questions.take(id)) {
             f->hide();
             f->deleteLater();
