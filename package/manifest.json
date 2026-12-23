@@ -1,0 +1,38 @@
+{
+  "manifest_version": "0.3",
+  "name": "kdenlive",
+  "display_name": "Kdenlive",
+  "version": "1.0.0",
+  "description": "Edit in the Kdenlive window you have open, live, by chatting with Claude.",
+  "long_description": "Claude reads and edits the project that is open in Kdenlive while you keep working in it. Changes appear at once, carry Claude's name on the timeline, and each one is a single step in Kdenlive's own undo history. A Claude button in Kdenlive's toolbar switches it on and off.\n\nCuts, trims, moves, fades, cross-fades, speed, volume, effects, titles and keyframe animation use Kdenlive's own tools, so you can adjust all of it by hand. Motion graphics that Kdenlive cannot draw are made as clips with transparency.\n\nThe first time, ask Claude to open Kdenlive. It puts a \"Kdenlive + Claude\" shortcut on your desktop; start Kdenlive from there from then on.",
+  "author": { "name": "Sutanup-XLRI", "url": "https://github.com/Sutanup-XLRI/kdenlive-mcp" },
+  "license": "GPL-3.0-or-later",
+  "icon": "icon.png",
+  "keywords": ["kdenlive", "video", "editing", "motion graphics", "timeline"],
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.js"],
+      "env": { "KDENLIVE_PATH": "${user_config.kdenlive_path}" }
+    }
+  },
+  "tools": [
+    { "name": "timeline", "description": "Read the timeline, the playhead, the selected clips, markers and the bin" },
+    { "name": "edit", "description": "Change the timeline live, as one undo step" },
+    { "name": "look", "description": "See the finished picture at chosen times, or the Kdenlive window" },
+    { "name": "graphic", "description": "Make a motion graphic with transparency and place it" },
+    { "name": "kdenlive", "description": "Open, save, go to a time, undo, find effects, import, render a section" },
+    { "name": "advanced", "description": "Reach Kdenlive functions the other tools do not cover" }
+  ],
+  "user_config": {
+    "kdenlive_path": {
+      "type": "file",
+      "title": "Kdenlive program (only if it is not found by itself)",
+      "description": "The file kdenlive.exe, for example C:\\Program Files\\kdenlive\\bin\\kdenlive.exe",
+      "required": false
+    }
+  },
+  "compatibility": { "platforms": ["win32", "linux"], "runtimes": { "node": ">=18.0.0" } }
+}

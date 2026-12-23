@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const server = spawn(process.execPath, [path.join(here, '../server/dist/index.mjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
+const server = spawn(process.execPath, [process.env.KDENLIVE_MCP_SERVER || path.join(here, '../server/dist/index.mjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
 const waiting = new Map();
 let buf = '';
 let next = 0;

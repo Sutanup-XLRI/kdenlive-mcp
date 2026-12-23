@@ -108,19 +108,21 @@ function writeLauncher(exe, plugins) {
 async function makeShortcut(cmd, exe) {
   const q = (s) => `'${s.replace(/'/g, "''")}'`;
   const ps = [
-    '$d = [Environment]::GetFolderPath("Desktop")',
-    '$f = Join-Path $d "Kdenlive + Claude.lnk"',
+    "$f = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Kdenlive + Claude.lnk'",
     '$s = (New-Object -ComObject WScript.Shell).CreateShortcut($f)',
     `$s.TargetPath = ${q(cmd)}`,
     `$s.WorkingDirectory = ${q(path.dirname(exe))}`,
     `$s.IconLocation = ${q(exe + ',0')}`,
     '$s.WindowStyle = 7',
-    '$s.Description = "Kdenlive with the Claude button"',
+    "$s.Description = 'Kdenlive with the Claude button'",
     '$s.Save()',
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
     'Write-Output $f',
   ].join('; ');
   const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], { timeout: 20000 });
-  return stdout.trim();
+  const file = stdout.trim();
+  if (!exists(file)) throw new Error('no shortcut');
+  return file;
 }
 
 function cleanEnv(extra) {
@@ -177,12 +179,12 @@ export async function open(project) {
   try {
     for (let i = 0; i < 40 && !c.info.ready && !c.info.dialog; i++) {
       await sleep(500);
-      c.info = await c.send('ping', {}, 5000);
+      c.info = await c.send('ping', {}, 25000);
     }
     if (project) {
       if (c.info.modified) throw new KdenliveError('unsaved', 'The project that is open now has unsaved changes. Ask the user whether to save it first (kdenlive {do:"save"}).');
       await c.request('call', { object: 'projectmanager', name: 'openFile', args: [project] }, 60000);
-      c.info = await c.send('ping', {}, 5000);
+      c.info = await c.send('ping', {}, 25000);
     }
     return { info: c.info, notes };
   } finally {
