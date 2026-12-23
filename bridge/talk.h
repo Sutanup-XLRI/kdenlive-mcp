@@ -795,14 +795,15 @@ protected:
         QFont bold = font();
         bold.setWeight(QFont::DemiBold);
         p.setFont(bold);
-        p.drawText(QRectF(14, 0, width() - 90, Head), Qt::AlignVCenter, on ? QStringLiteral("Running ") + word : word + QStringLiteral(" finished"));
+        p.drawText(QRectF(14, 0, width() - 90, head()), Qt::AlignVCenter, on ? QStringLiteral("Running ") + word : word + QStringLiteral(" finished"));
         p.setFont(font());
         p.setPen(l.faint);
-        p.drawText(QRectF(0, 0, width() - 14, Head), Qt::AlignVCenter | Qt::AlignRight, lasted(on ? m_since.elapsed() : m_took));
+        p.drawText(QRectF(0, 0, width() - 14, head()), Qt::AlignVCenter | Qt::AlignRight, lasted(on ? m_since.elapsed() : m_took));
 
         const qreal t = m_since.elapsed() / 1000.0;
+        const int high = line();
         for (const One &o : m_all) {
-            const QRectF row(8, o.top, width() - 16, Row);
+            const QRectF row(8, o.top, width() - 16, this->row());
             if (m_over == o.id) {
                 p.setPen(Qt::NoPen);
                 p.setBrush(l.hover);
@@ -811,7 +812,7 @@ protected:
             QPainterPath arrow;
             arrow.addPolygon(QPolygonF({{0, 0}, {0, 13}, {3.6, 9.9}, {6.2, 15}, {8.4, 13.9}, {6, 8.9}, {10.6, 8.4}, {0, 0}}));
             p.save();
-            p.translate(row.left() + 8, o.top + 10);
+            p.translate(row.left() + 8, o.top + high / 2.0 + 1);
             p.setPen(QPen(QColor(255, 255, 255, 210), 1));
             p.setBrush(o.color);
             p.drawPath(arrow);
@@ -823,32 +824,32 @@ protected:
             p.setFont(bold);
             p.setPen(o.color);
             const int name = QFontMetrics(bold).horizontalAdvance(o.name);
-            p.drawText(QRectF(row.left() + 27, o.top + 5, row.width() - 27 - room, 18), Qt::AlignVCenter, QFontMetrics(bold).elidedText(o.name, Qt::ElideRight, int(row.width()) - 27 - room));
+            p.drawText(QRectF(row.left() + 27, o.top + 4, row.width() - 27 - room, high), Qt::AlignVCenter, QFontMetrics(bold).elidedText(o.name, Qt::ElideRight, int(row.width()) - 27 - room));
             p.setFont(font());
             p.setPen(l.faint);
             const int left = int(row.left()) + 27 + name + 8;
             const int space = width() - 8 - room - left;
             if (space > 40) {
-                p.drawText(QRectF(left, o.top + 5, space, 18), Qt::AlignVCenter, fontMetrics().elidedText(o.job, Qt::ElideRight, space));
+                p.drawText(QRectF(left, o.top + 4, space, high), Qt::AlignVCenter, fontMetrics().elidedText(o.job, Qt::ElideRight, space));
             }
             p.setPen(o.state == Going ? l.soft : l.faint);
-            p.drawText(QRectF(row.left() + 27, o.top + 22, row.width() - 27 - room, 18), Qt::AlignVCenter,
+            p.drawText(QRectF(row.left() + 27, o.top + 4 + high, row.width() - 27 - room, high), Qt::AlignVCenter,
                        fontMetrics().elidedText(o.doing, Qt::ElideRight, int(row.width()) - 27 - room));
-            const QRectF corner(row.right() - 28, o.top + 11, 18, 18);
+            const QRectF corner(row.right() - 28, o.top + 4 + high - 9, 18, 18);
             if (halts) {
                 paintIcon(p, Icon::Stop, corner, l.soft);
             } else if (o.state != Going) {
                 paintIcon(p, o.state == Fine ? Icon::Tick : Icon::Cross, corner, o.state == Fine ? l.good : l.bad, 1.8);
             } else if (!right.isEmpty()) {
                 p.setPen(l.soft);
-                p.drawText(QRectF(row.right() - 46, o.top + 5, 38, 30), Qt::AlignVCenter | Qt::AlignRight, right);
+                p.drawText(QRectF(row.right() - 46, o.top + 4, 38, 2 * high), Qt::AlignVCenter | Qt::AlignRight, right);
             } else {
                 p.setPen(QPen(o.color, 1.8, Qt::SolidLine, Qt::RoundCap));
                 p.setBrush(Qt::NoBrush);
                 p.drawArc(corner.adjusted(2, 2, -2, -2), int(-t * 330 * 16) % 5760, 100 * 16);
             }
             // How far: the true share where it is known, otherwise a sign of life.
-            const QRectF track(row.left() + 27, o.top + Row - 7, row.width() - 27 - 12, 3);
+            const QRectF track(row.left() + 27, row.bottom() - 7, row.width() - 27 - 12, 3);
             if (o.state == Going) {
                 p.setPen(Qt::NoPen);
                 p.setBrush(l.line);
@@ -866,10 +867,10 @@ protected:
             }
             if (o.open) {
                 p.setPen(l.faint);
-                int y = o.top + Row;
+                int y = o.top + this->row();
                 for (const QString &d : o.steps) {
-                    p.drawText(QRectF(row.left() + 27, y, row.width() - 40, 18), Qt::AlignVCenter, fontMetrics().elidedText(QStringLiteral("·  ") + d, Qt::ElideRight, int(row.width()) - 40));
-                    y += 18;
+                    p.drawText(QRectF(row.left() + 27, y, row.width() - 40, high), Qt::AlignVCenter, fontMetrics().elidedText(QStringLiteral("·  ") + d, Qt::ElideRight, int(row.width()) - 40));
+                    y += high;
                 }
             }
         }
@@ -906,7 +907,10 @@ protected:
     }
 
 private:
-    enum { Head = 34, Row = 48 };
+    // As high as the font needs, which differs between computers.
+    int line() const { return qMax(17, fontMetrics().height() + 1); }
+    int head() const { return line() + 16; }
+    int row() const { return 2 * line() + 14; }
     enum State { Going, Fine, Failed };
     struct One
     {
@@ -942,7 +946,7 @@ private:
     int at(const QPoint &q) const
     {
         for (int i = 0; i < m_all.size(); ++i) {
-            if (q.y() >= m_all[i].top && q.y() < m_all[i].top + Row) {
+            if (q.y() >= m_all[i].top && q.y() < m_all[i].top + row()) {
                 return i;
             }
         }
@@ -951,13 +955,13 @@ private:
 
     void lay()
     {
-        int y = Head;
+        int y = head();
         for (One &o : m_all) {
             o.top = y;
-            y += Row;
+            y += row();
             const bool words = o.open && !o.report->said().isEmpty();
             if (o.open) {
-                y += int(o.steps.size()) * 18;
+                y += int(o.steps.size()) * line();
             }
             o.report->setVisible(words);
             if (words) {
