@@ -35,6 +35,11 @@ const real = (v, p) => {
 const KEYED = /^(animated|animatedrect|geometry|keyframe|simplekeyframe|animatedfakerect|animatedpoint|animatedfakepoint)$/;
 export const isAnimated = (exe, id, name) => KEYED.test(load(exe).find((e) => e.id === id)?.params.find((p) => p.name === name)?.type || '');
 
+export const animated = (exe, id) =>
+  (load(exe).find((e) => e.id === id)?.params || [])
+    .filter((p) => KEYED.test(p.type || ''))
+    .map((p) => ({ name: p.name, fallback: p.type === 'animatedpoint' ? p.default?.split(' ').slice(0, 2).join(' ') : p.default }));
+
 function param(p) {
   if (['readonly', 'hidden'].includes(p.type) || !p.name) return null;
   const range = p.min !== undefined && p.max !== undefined && !/%/.test(p.min + p.max) ? ` ${real(p.min, p)}..${real(p.max, p)}` : '';

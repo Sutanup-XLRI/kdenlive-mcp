@@ -1,5 +1,5 @@
 // Checks the whole chain against a real, running Kdenlive with an EMPTY, unsaved project:
-//   node test/live.mjs [edits|pictures] [part of a check's name]
+//   node test/live.mjs [edits|pictures|window] [part of a check's name]
 // It makes its own test clips, and refuses to touch a project that has anything in it.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -78,7 +78,18 @@ const music = make('music.mp3', ['-f', 'lavfi', '-i', 'sine=220:d=30', '-c:a', '
 
 await good('edit', edit('place', { do: 'place', file: one, track: 'V1', at: 0 }, { do: 'place', file: two, track: 'V2', at: 5, in: 2, length: 4, only: 'video' }, { do: 'place', file: music, track: 'A2', at: 0, length: 20 }), /V1 interview one\.mp4 0:00–0:20 \+A1/, /V2 b-roll\.mp4 0:05–0:09 from 0:02/, /A2 music\.mp3 0:00–0:20/);
 
-if (part !== 'pictures') {
+if (part === 'all' || part === 'edits') {
+  await check('many clips at once, while the project is being read', async () => {
+    const files = Array.from({ length: 8 }, (_, n) => path.join(dir, `many ${n + 1}.mp4`));
+    for (const f of files) fs.copyFileSync(two, f);
+    // Kdenlive freezes if it saves while it is reading a clip, and reading the project means saving a copy.
+    const all = await Promise.all([tool('kdenlive', { do: 'import', files }), ...Array.from({ length: 6 }, () => tool('timeline', {}))]);
+    for (const r of all) assert.ok(r.ok, r.text);
+    assert.equal(all[0].text.match(/many \d\.mp4 \(video\+audio, 0:12\)/g).length, 8);
+    await bad('edit', edit('x', { do: 'place', file: path.join(dir, 'not there.mp4'), at: 40 }), /There is no file/);
+    fs.writeFileSync(path.join(dir, 'broken.mp4'), 'this is not a film');
+    await bad('kdenlive', { do: 'import', files: [path.join(dir, 'broken.mp4')] }, /did not take in broken\.mp4/);
+  });
   await check('a failing list of edits changes nothing', async () => {
     const before = await state();
     await bad('edit', edit('x', { do: 'delete', clip: 'V2@6' }, { do: 'cut', at: 3 }, { do: 'move', clip: 'V1@1', by: -10 }), /Op 3 \(move\).*unchanged/s);
@@ -95,6 +106,18 @@ if (part !== 'pictures') {
     await good('kdenlive', { do: 'redo' });
     assert.match(await state(), /length 0:18/);
     await good('kdenlive', { do: 'undo' });
+  });
+  await check('a file that an edit brought in goes along with it', async () => {
+    const before = await state();
+    const [a, b] = ['first.mp4', 'second.mp4'].map((n) => (fs.copyFileSync(two, path.join(dir, n)), path.join(dir, n)));
+    await good('edit', edit('first', { do: 'place', file: a, track: 'V2', at: 30, length: 2 }));
+    await good('edit', edit('second', { do: 'place', file: b, track: 'V2', at: 34, length: 2 }));
+    await good('kdenlive', { do: 'undo', steps: 2 }, /^Undid: Claude: second, Claude: first$/);
+    assert.equal(await state(), before);
+    assert.doesNotMatch((await good('timeline', {})).text, /first\.mp4|second\.mp4/);
+    await good('kdenlive', { do: 'redo' }, /^Redid: Claude: first$/);
+    assert.match(await state(), /V2 .*first\.mp4|first\.mp4 0:30/);
+    await good('kdenlive', { do: 'undo' }, /^Undid: Claude: first$/);
   });
   await check('cut, ripple trim, cross-fade', async () => {
     await good('edit', edit('mix', { do: 'cut', at: 10 }, { do: 'trim', clip: 'V1@11', start: 11, ripple: true }, { do: 'crossfade', clip: 'V1@11' }), /crossfade 0:01/);
@@ -156,7 +179,7 @@ if (part !== 'pictures') {
     assert.ok(!(await state()).includes('#'));
   });
 }
-if (part !== 'edits') {
+if (part === 'all' || part === 'pictures') {
   const pixel = async (at, x, y) => {
     const r = await good('look', { at: [at], width: 640 });
     const f = path.join(dir, 'look.jpg');
@@ -189,6 +212,86 @@ if (part !== 'edits') {
     assert.ok(fs.statSync(r.text.match(/ to (.*\.mp4) \(/)[1]).size > 1000);
   });
   await check('window picture', async () => assert.ok((await good('look', { window: true })).image));
+}
+if (part === 'all' || part === 'window') {
+  // Everything else in the window, used by hand as the user would.
+  const use = (args, ...wants) => good('window', args, ...wants);
+  const lines = (r) => r.text.split('\n').filter((l) => /^\[\d+\]/.test(l)).length;
+  const names = (await use({})).text;
+  const all = [...names.matchAll(/^(?:Sections open|Behind another one|Closed): (.*)$/gm)].flatMap((m) => m[1].split(', '));
+  await check('every section comes to the front', async () => {
+    assert.ok(all.length > 15, names);
+    const closed = names.match(/^Closed: (.*)$/m)?.[1].split(', ') ?? [];
+    const said = [];
+    for (const section of all) {
+      const r = await use({ section, list: true, close: closed.includes(section) });
+      said.push(`${section} ${lines(r)}`);
+    }
+    console.log(`     things to use in each: ${said.join(', ')}`);
+  });
+  const id = (await good('timeline', { bin: false })).text.match(/#(\d+) interview one/)[1];
+  await check('mixer: level, mute and solo', async () => {
+    await use({ section: 'Audio Mixer', do: [{ set: 'A2: dB', to: -9 }, { click: 'A1: Mute track' }] }, /now -9/);
+    await good('timeline', {}, /A1[^:\n]*\(muted\)/);
+    const button = (await use({ section: 'Audio Mixer' })).text.match(/^\[(\d+)\] button "A1: (?:Mute|Unmute)/m)[1];
+    await use({ do: [{ click: button }] });
+    assert.ok(!(await state()).includes('(muted)'));
+  });
+  await check('effects: find one, apply it, change its settings', async () => {
+    await use({ do: [{ click: `#${id}` }] });
+    await use({ section: 'Effects', do: [{ set: 'Search…', to: 'sepia' }, { wait: 0.4 }, { double: 'Sepia' }] });
+    await good('timeline', {}, /interview one[^\n]*\[Sepia\]/);
+    await use({ section: 'Effect/Composition Stack', do: [{ set: 'Chrominance U', to: 90 }] }, /now 90/);
+    await use({ do: [{ click: 'Delete effect' }] });
+    assert.ok(!(await state()).includes('Sepia'));
+  });
+  await check('the menu of a clip, and dragging clips and media', async () => {
+    await use({ do: [{ right: `#${id}` }] }, /A menu is open/, /Change Speed/);
+    await use({ do: [{ key: 'Escape' }] });
+    const roll = (await good('timeline', { bin: false })).text.match(/#(\d+) b-roll/)[1];
+    await use({ do: [{ drag: `#${roll}`, by: [120, 0] }] });
+    assert.ok(!/b-roll\.mp4 0:05–0:09/.test(await state()), 'the clip did not move');
+  });
+  await check('bin: folder, rename, properties', async () => {
+    await use({ section: 'Project Bin', do: [{ click: 'Create Folder' }, { wait: 0.3 }, { type: 'Sound', enter: true }] });
+    await use({ section: 'Project Bin', list: true }, /row "Sound/);
+    await use({ section: 'Project Bin', do: [{ click: 'b-roll.mp4' }, { wait: 0.5 }] });
+    await use({ section: 'Clip Properties' }, /1280x720/);
+  });
+  await check('notes and subtitles', async () => {
+    await use({ section: 'Project Notes', do: [{ set: 'text', to: 'Ask for the logo' }] }, /now Ask for the logo/);
+    await use({ section: 'Subtitles', do: [{ click: 'Add subtitle' }, { wait: 0.5 }, { set: 'sub text', to: 'Good morning' }] }, /now Good morning/);
+  });
+  await check('dialogs: a marker, project settings, all settings pages, render', async () => {
+    await good('edit', edit('mark', { do: 'marker', at: 3, text: 'here' }));
+    await good('kdenlive', { do: 'goto', at: 3 });
+    await use({ do: [{ click: 'Edit Timeline Marker…' }] }, /Comment/);
+    await use({ do: [{ set: 'Comment', to: 'Intro ends' }, { click: 'OK' }] });
+    await good('timeline', {}, /Intro ends/);
+    await use({ do: [{ click: 'Project Settings…' }] }, /Dialog "Project Settings"/);
+    await bad('window', { section: 'Effects' }, /has to be answered/);
+    await use({ do: [{ click: 'Cancel' }] });
+    const s = await use({ do: [{ click: 'Configure Kdenlive…' }] }, /Dialog "Configure/);
+    const pages = [...s.text.matchAll(/^\[(\d+)\] row "([^"]+)"/gm)].map((m) => m[2]);
+    assert.ok(pages.length > 5, s.text);
+    for (const p of pages) assert.ok(lines(await use({ do: [{ click: p }], list: true })) > pages.length);
+    await use({ do: [{ click: 'Cancel' }] });
+    await use({ do: [{ click: 'Render…' }, { wait: 0.5 }], list: true });
+    await use({ section: 'Rendering' }, /Output file/);
+    await use({ section: 'Rendering', do: [{ click: 'Close' }] });
+  });
+  await check('a title written on the canvas of the title editor', async () => {
+    await use({ do: [{ click: 'Add Title Clip…' }] }, /font size/);
+    await use({ see: true });
+    await use({ do: [{ click: [320, 320] }, { wait: 0.3 }, { type: 'Hello' }, { click: 'Create Title' }, { wait: 0.5 }] });
+    await good('timeline', {}, /Hello|Text/);
+  });
+  await check('what is the user\'s stays with the user', async () => {
+    await bad('window', { do: [{ click: 'Quit' }] }, /for the user to do/);
+    await bad('window', { do: [{ key: 'Ctrl+Q' }] }, /for the user to do/);
+    await bad('window', { do: [{ click: 'Claude' }] }, /nothing called/);
+    await bad('window', { section: 'Claude' }, /no section/);
+  });
 }
 console.log(`${passed} passed, ${failed.length} failed${failed.length ? ': ' + failed.join('; ') : ''}`);
 server.kill();

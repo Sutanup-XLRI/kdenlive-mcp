@@ -1,6 +1,6 @@
 // Motion, written as Kdenlive's own Transform keyframes. Nothing is rendered: the user can
 // drag, retime or delete every key in Kdenlive afterwards.
-import { parseKeys, writeKeys } from './effects.mjs';
+import { parseKeys, valueAt, writeKeys } from './effects.mjs';
 
 // Kdenlive's easing codes. A key's code shapes the stretch from that key to the next.
 export const EASE = {
@@ -20,21 +20,6 @@ const pick = (table, name, fallback) => {
 
 // State vector: x y w h opacity rotation
 const scaled = ([x, y, w, h, o, r], s, fx = 0.5, fy = 0.5) => [x + (w - w * s) * fx, y + (h - h * s) * fy, w * s, h * s, o, r];
-
-function valueAt(keys, f) {
-  if (f <= keys[0].f) return keys[0].v;
-  for (let i = 1; i < keys.length; i++) {
-    if (f <= keys[i].f) {
-      const a = keys[i - 1];
-      const b = keys[i];
-      if (f === b.f) return b.v;
-      if (a.ease === '|') return a.v;
-      const t = (f - a.f) / (b.f - a.f);
-      return a.v.map((x, n) => x + (b.v[n] - x) * t);
-    }
-  }
-  return keys[keys.length - 1].v;
-}
 
 function merge(rect, rotation) {
   const frames = [...new Set([...rect, ...rotation].map((k) => k.f))].sort((a, b) => a - b);

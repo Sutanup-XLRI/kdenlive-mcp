@@ -14,6 +14,8 @@
 //
 // It uses public Qt API only, so one binary serves several Kdenlive releases.
 
+#include "loading.h"
+
 #include <QAbstractButton>
 #include <QAbstractItemModel>
 #include <QAbstractProxyModel>
@@ -397,22 +399,15 @@ static QObject *monitorWidget(const char *dockName)
     return nullptr;
 }
 
-static QAbstractItemModel *binModel()
+static QAbstractItemModel *binModel() { return clipList(requireMainWindow()); }
+
+// Refuses for a moment if saving would freeze Kdenlive; whoever asked tries again.
+static void mustBeAbleToSave()
 {
-    const auto bins = descendants(requireMainWindow(), "Bin");
-    for (QObject *b : bins) {
-        const auto views = b->findChildren<QAbstractItemView *>();
-        for (QAbstractItemView *v : views) {
-            QAbstractItemModel *m = v->model();
-            while (auto *proxy = qobject_cast<QAbstractProxyModel *>(m)) {
-                m = proxy->sourceModel();
-            }
-            if (m && isA(m, "ProjectItemModel")) {
-                return m;
-            }
-        }
+    const QString clip = clipBeingRead(binModel());
+    if (!clip.isEmpty()) {
+        fail(QStringLiteral("loading"), QStringLiteral("Kdenlive is still reading \"%1\" into the project bin. Try again in a moment.").arg(clip));
     }
-    return nullptr;
 }
 
 static QObject *effectStackModel()
@@ -1222,6 +1217,9 @@ private:
     QJsonValue step(const QString &op, const QJsonObject &p)
     {
         if (op == QLatin1String("call")) {
+            if (p.value(QStringLiteral("name")).toString().contains(QLatin1String("save"), Qt::CaseInsensitive)) {
+                mustBeAbleToSave();
+            }
             return toJson(invoke(resolve(p.value(QStringLiteral("object")).toString()), p.value(QStringLiteral("name")).toString(),
                                  p.value(QStringLiteral("args")).toArray()));
         }
@@ -1241,6 +1239,9 @@ private:
             }
             if (!a->isEnabled()) {
                 fail(QStringLiteral("action_disabled"), QStringLiteral("The action '%1' is disabled in Kdenlive right now.").arg(n));
+            }
+            if (n.contains(QLatin1String("save"))) {
+                mustBeAbleToSave();
             }
             a->trigger();
             return true;
@@ -1421,6 +1422,7 @@ private:
     // copy also goes there; "keep" is for copies another program reads for a while, such as a render.
     static QJsonValue snapshot(const QString &to, bool keep)
     {
+        mustBeAbleToSave();
         QObject *manager = resolve(QStringLiteral("projectmanager"));
         const QDir root(QDir(QDir::tempPath()).filePath(QStringLiteral("kdenlive-claude")));
         const auto old = root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
@@ -1506,7 +1508,7 @@ private:
             fail(QStringLiteral("no_project"), QStringLiteral("No project is open in Kdenlive."));
         }
         QJsonArray recent;
-        for (int i = s->index() - 1; i >= 0 && recent.size() < 15; --i) {
+        for (int i = s->index() - 1; i >= 0 && recent.size() < 100; --i) {
             recent.append(s->text(i));
         }
         return QJsonObject{{QStringLiteral("index"), s->index()},

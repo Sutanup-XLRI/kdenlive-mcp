@@ -123,15 +123,17 @@ export class Connection {
     return new KdenliveError('timeout', 'Kdenlive did not answer in time. It may be busy loading or rendering; try again in a moment.');
   }
 
-  // Wait out short interruptions (the user dragging, another agent's edit, start-up).
+  // Wait out short interruptions: the user dragging, another agent's edit, start-up, and clips that
+  // Kdenlive is still reading in, which can take longer.
   async request(method, params = {}, ms = 15000, patience = 6000) {
-    const until = Date.now() + patience;
+    const began = Date.now();
     for (;;) {
       try {
         return await this.send(method, params, ms);
       } catch (e) {
-        if (!['user_busy', 'busy', 'not_ready'].includes(e.code) || Date.now() > until) throw e;
-        await sleep(150);
+        const most = { user_busy: patience, busy: patience, not_ready: patience, loading: Math.max(patience, 30000) }[e.code] ?? 0;
+        if (Date.now() - began >= most) throw e;
+        await sleep(e.code === 'loading' ? 50 : 150);
       }
     }
   }
@@ -160,10 +162,12 @@ export function dialogText(d) {
 }
 
 // With several Kdenlive windows open, stay with the one used so far while it is there and switched on.
-let current = null;
+// The chat beside a Kdenlive belongs to that window and never reaches for another.
+export const OWN = Number(process.env.KDENLIVE_PANEL) || 0;
+let current = OWN || null;
 export async function connect() {
   const found = [];
-  for (const inst of instances().sort((a, b) => (b.pid === current) - (a.pid === current))) {
+  for (const inst of instances().filter((i) => !OWN || i.pid === OWN).sort((a, b) => (b.pid === current) - (a.pid === current))) {
     const c = await Connection.open(inst);
     if (!c) continue;
     found.push(c);

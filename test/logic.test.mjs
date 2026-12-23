@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { animate } from '../server/src/animate.mjs';
-import { effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
-import { fmt, toFrames } from '../server/src/time.mjs';
+import { align, effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
+import { above, complete } from '../server/src/room.mjs';
+import { STYLE_NAMES, lengthOf, styled } from '../server/src/styles.mjs';
+import { fmt, stretch, toFrames } from '../server/src/time.mjs';
 import { titleXml } from '../server/src/title.mjs';
+import { written } from '../server/src/written.mjs';
 
 const clip = (o = {}) => ({ in: 50, length: 100, W: 1920, H: 1080, frames: (t) => toFrames(t, 25), asSeconds: (f) => f / 25, ...o });
 
@@ -76,4 +79,81 @@ test('switched-off effects are found in the project file', () => {
   assert.deepEqual(at(75), [false, true]);
   assert.equal(at(30), null);
   assert.equal(effectsOff(xml + xml.replace('>1<', '>0<'), 25, { start: 25, duration: 50, binId: 4, ids: ['blur', 'grey'] }), null);
+});
+
+test('the keyframes of one effect line up', () => {
+  const props = { rect: '0=0 0 100 100 1;10$=50 0 100 100 1;20=50 0 100 100 0', rotation: '0', name: '0=a', level: '5|=1;20=3' };
+  align(props, [{ name: 'rect' }, { name: 'rotation' }, { name: 'rotate_anchor', fallback: '0.5 0.5' }, { name: 'name' }, { name: 'level' }, { name: 'gone' }], 0);
+  assert.equal(props.rotation, '0=0;5=0;10=0;20=0');
+  assert.equal(props.rotate_anchor, '0=0.5 0.5;5=0.5 0.5;10=0.5 0.5;20=0.5 0.5');
+  assert.equal(props.rect, '0=0 0 100 100 1;5=25 0 100 100 1;10$=50 0 100 100 1;20=50 0 100 100 0');
+  assert.equal(props.level, '0=1;5|=1;10|=1;20=3');
+  assert.equal(props.name, '0=a');
+  assert.ok(!('gone' in props));
+  const still = { rect: '0=0 0 100 100 1', rotation: '0' };
+  align(still, [{ name: 'rect' }, { name: 'rotation' }], 0);
+  assert.deepEqual(still, { rect: '0=0 0 100 100 1', rotation: '0' });
+});
+
+test('a call is understood while it is still being written', () => {
+  const whole = { label: 'a "b" [c', n: 12.5, ops: [{ do: 'cut', at: [1, 2, { x: ']' }] }, { do: 'title', text: 'he said \\"hi\\" {' }, 7], on: true, last: 'x' };
+  const text = JSON.stringify(whole);
+  let seen = 0;
+  for (let n = 0; n <= text.length; n++) {
+    const now = written(text.slice(0, n));
+    assert.ok((now.ops?.length ?? 0) >= seen);
+    seen = now.ops?.length ?? 0;
+    for (const [k, v] of Object.entries(now)) assert.deepEqual(v, k === 'ops' ? whole.ops.slice(0, seen) : whole[k]);
+  }
+  assert.deepEqual(written(text), whole);
+});
+
+test('where a helper is going to work', () => {
+  assert.deepEqual(stretch('tighten 0:10-0:40', 25), { from: 250, to: 1000 });
+  assert.deepEqual(stretch('0:10.5 – 1:20 on V2', 25), { from: 263, to: 2000 });
+  assert.deepEqual(stretch('fade 3s to 5s', 25), { from: 75, to: 125 });
+  assert.equal(stretch('two of 3-4 clips', 25), null);
+  assert.equal(stretch('make 2 titles', 25), null);
+});
+
+test('every ready-made style makes a page, and text cannot break out of it', () => {
+  for (const style of STYLE_NAMES) {
+    const a = { style, text: style === 'counter' ? '\u20b912,50,000 <b>' : '<script>alert(1)</script> | চিত্ত বিনিময়', sub: '"><img>', items: ['<i>Kolkata</i>: 82%', 'Dhaka: 74%'], x: 20, y: 30 };
+    for (const [W, H] of [[1920, 1080], [1080, 1920]]) {
+      const page = styled(a, W, H, lengthOf(a));
+      assert.doesNotMatch(page, /<script>alert|<img|<i>|undefined|NaN/, style);
+      assert.match(page, new RegExp(`width:${W}px;height:${H}px`));
+    }
+  }
+  assert.throws(() => styled({ style: 'cinematic' }, 1920, 1080, 4), /needs text/);
+  assert.throws(() => styled({ style: 'waves', text: 'a' }, 1920, 1080, 4), /There is no style "waves"/);
+  assert.doesNotMatch(styled({ style: 'rise', text: 'a', color: 'red;}</style>', font: 'x"}</style>' }, 1920, 1080, 4), /red;|x"}/);
+});
+
+test('numbers count up in the way they are written', () => {
+  const js = (text) => /minimumFractionDigits:(\d),.*?useGrouping:(\w+).*?F\.format\(([\d.]+)\*/.exec(styled({ style: 'counter', text }, 1920, 1080, 4)).slice(1);
+  assert.deepEqual(js('12,500'), ['0', 'true', '12500']);
+  assert.deepEqual(js('\u20b912,50,000'), ['0', 'true', '1250000']);
+  assert.deepEqual(js('98.6%'), ['1', 'false', '98.6']);
+  assert.deepEqual(js('1974'), ['0', 'false', '1974']);
+});
+
+test('only a background that covers everything counts as solid', () => {
+  const solid = (background) => /background-color:#000/.test(styled({ style: 'rise', text: 'a', background }, 1920, 1080, 4));
+  assert.equal(solid('linear-gradient(#123, #456789)'), true);
+  assert.equal(solid('linear-gradient(transparent, #000)'), false);
+  assert.equal(solid('linear-gradient(rgba(0,0,0,.5), #000)'), false);
+  assert.equal(solid('linear-gradient(#0008, #000)'), false);
+});
+
+test('titles and graphics go on the lowest free track above the footage', () => {
+  const t = (id, ...items) => ({ id, audio: false, locked: false, items: items.map(([start, end]) => ({ start, end })) });
+  const tl = { tracks: [t(3), t(2, [100, 200]), t(1, [0, 900]), { id: 9, audio: true, items: [] }] };
+  assert.equal(above(tl, 0, 100).id, 2);
+  assert.equal(above(tl, 150, 250).id, 3);
+  tl.tracks[0].locked = true;
+  assert.equal(above(tl, 150, 250), undefined);
+  // A sweep has its middle on the cut that it hides.
+  assert.deepEqual(complete({ style: 'sweep', at: 10 }, 25), { style: 'sweep', duration: 1, at: '238f' });
+  assert.equal(complete({ html: '<p>', at: 1 }, 25).duration, 4);
 });
