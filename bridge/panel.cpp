@@ -1098,19 +1098,39 @@ private:
         }
     }
 
+    // What runs Claude's Kdenlive tools. The extension fetches it for a computer that has none.
+    static QString findNode(const QJsonObject &panel)
+    {
+        const QString known = panel.value(s("server")).toObject().value(s("command")).toString();
+        if (!known.isEmpty()) {
+            return known;
+        }
+        const QString installed = qEnvironmentVariable("ProgramFiles") + s("/nodejs/node.exe");
+        for (const QString &f : {panel.value(s("node")).toString(), installed, QStandardPaths::findExecutable(s("node"))}) {
+            if (!f.isEmpty() && QFileInfo(f).isFile() && QFileInfo(f).isExecutable()) {
+                return f;
+            }
+        }
+        return {};
+    }
+
     bool begin(bool quietly)
     {
         const QJsonObject j = readJson(homeFolder() + s("/panel.json"));
         const QString exe = findClaude(j.value(s("claude")).toString());
-        const QJsonObject server = j.value(s("server")).toObject();
-        if (exe.isEmpty() || server.isEmpty()) {
+        QJsonObject server = j.value(s("server")).toObject();
+        const QString node = findNode(j);
+        if (exe.isEmpty() || server.isEmpty() || node.isEmpty()) {
             if (!quietly) {
-                note(exe.isEmpty() ? s("Claude Code was not found on this computer. The panel uses it to run Claude on your own account. "
-                                       "Install it from claude.com/claude-code, then send your message again.")
-                                   : s("The panel is not set up yet. In Claude Desktop, ask Claude to open Kdenlive once, then send your message again."));
+                note(exe.isEmpty()                      ? s("Claude Code was not found on this computer. The panel uses it to run Claude on your own account. "
+                                                            "Install it from claude.com/claude-code, then send your message again.")
+                         : server.isEmpty()             ? s("The panel is not set up yet. In Claude Desktop, ask Claude to open Kdenlive once, then send your message again.")
+                         : j.contains(s("failed"))      ? s("Claude's Kdenlive tools need Node.js, and it could not be downloaded. Install it from nodejs.org, then send your message again.")
+                                                        : s("Node.js, which runs Claude's Kdenlive tools, is being downloaded. That happens only once. Send your message again in a moment."));
             }
             return false;
         }
+        server.insert(s("command"), node);
         const QJsonObject config{{s("mcpServers"), QJsonObject{{s("kdenlive"), server}}}};
         QStringList args{s("-p"),
                          s("--input-format"), s("stream-json"),
