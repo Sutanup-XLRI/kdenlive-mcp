@@ -851,12 +851,26 @@ public:
         wake();
     }
 
-    // To the server that belongs to this window's own chat: what Claude is writing at the moment.
+    // The server that belongs to this window's own chat is there.
+    bool joined() const { return m_mine; }
+
+    // To that server: what Claude is writing at the moment.
     void draft(const QJsonObject &o)
     {
         if (m_mine) {
             m_mine->write(QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n');
         }
+    }
+
+    // Something the panel wants to know from it, such as what is on the timeline now. Always
+    // answered: with nothing if it takes too long.
+    void ask(QJsonObject o, int patience, const std::function<void(const QJsonObject &)> &then)
+    {
+        const int id = ++m_wants;
+        o.insert(s("id"), id);
+        m_asked.insert(id, then);
+        QTimer::singleShot(m_mine ? patience : 0, this, [this, id]() { answered(id, {}); });
+        draft(o);
     }
 
     bool eventFilter(QObject *o, QEvent *e) override
@@ -888,7 +902,16 @@ private:
     QElapsedTimer m_touched;
     QElapsedTimer m_moved;
     int m_pace{90};
+    int m_wants{0};
+    QHash<int, std::function<void(const QJsonObject &)>> m_asked;
     bool m_closed{false};
+
+    void answered(int id, const QJsonObject &answer)
+    {
+        if (const auto then = m_asked.take(id)) {
+            then(answer);
+        }
+    }
 
     static QString key(const QString &who) { return isMain(who) ? s("claude") : who.toLower(); }
 
@@ -1149,6 +1172,10 @@ private:
                 m_mine = from;
             }
             from->write("{\"panel\":1}\n");
+            return;
+        }
+        if (what == s("answer")) {
+            answered(o.value(s("id")).toInt(), o);
             return;
         }
         if (o.contains(s("pace"))) {
