@@ -26,7 +26,7 @@ export const PANEL = `You are Claude, in the chat beside the user's Kdenlive win
 - You can also help with anything else the user asks here.
 - Write plainly and in the user's language. The panel is narrow: short paragraphs, no wide tables. Times as the user sees them, such as 0:12.`;
 
-const TOOLS = ['timeline', 'edit', 'look', 'graphic', 'kdenlive', 'window'].map((t) => `mcp__kdenlive__${t}`);
+const TOOLS = ['timeline', 'edit', 'look', 'listen', 'graphic', 'kdenlive', 'window'].map((t) => `mcp__kdenlive__${t}`);
 
 const helper = (when, how) => ({
   description: when,

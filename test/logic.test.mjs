@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { animate } from '../server/src/animate.mjs';
 import { align, effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
+import { beat, divide, loudness, sounds } from '../server/src/listen.mjs';
 import { above, complete } from '../server/src/room.mjs';
 import { STYLE_NAMES, lengthOf, styled } from '../server/src/styles.mjs';
 import { fmt, stretch, toFrames } from '../server/src/time.mjs';
@@ -159,10 +160,10 @@ test('titles and graphics go on the lowest free track above the footage', () => 
 });
 
 test('helpers at work at the same time stay in step when one of them shortens the film', async () => {
-  const { current, currentTime, happened, heard, news, partsOf, stand, forget } = await import('../server/src/shifts.mjs');
+  const { current, currentTime, happened, heard, news, stand, forget } = await import('../server/src/shifts.mjs');
   forget();
   const fps = 25;
-  const ed = { fps, tl: { items: [{ id: 5 }, { id: 20 }, { id: 30, track: 3, start: 0 }] }, t: (v) => toFrames(v, fps), track: (x) => ({ id: { V1: 1, V2: 2, A2: 3 }[x] ?? assert.fail(x) }), look: (r) => (String(r).startsWith('A2') ? { track: 3, start: 0 } : null) };
+  const ed = { fps, tl: { items: [{ id: 5, start: 0, end: 125 }, { id: 20, start: 125, end: 400 }, { id: 30, track: 3, start: 0, end: 900 }] }, t: (v) => toFrames(v, fps), track: (x) => ({ id: { V1: 1, V2: 2, A2: 3 }[x] ?? assert.fail(x) }), look: (r) => (String(r).startsWith('A2') ? { track: 3, start: 0 } : null) };
   heard(''); // Claude has read the timeline and starts three helpers
   await new Promise((r) => setTimeout(r, 2));
   const cuts = stand('Cuts');
@@ -182,8 +183,9 @@ test('helpers at work at the same time stay in step when one of them shortens th
   assert.deepEqual(f([{ do: 'fade', clip: 'V1@16', in: 1 }]), [{ do: 'fade', clip: 'V1@=263f', in: 1 }]);
   assert.deepEqual(f([{ do: 'fade', clip: 'A2@16', in: 1 }]), [{ do: 'fade', clip: 'A2@16', in: 1 }], 'the music did not move');
   assert.deepEqual(f([{ do: 'volume', clip: 'A2@1', db: [[0, -4], [16, -14]] }])[0].db, [['0f', -4], ['263f', -14]], 'but its volume follows the film');
-  assert.deepEqual(partsOf(5, base, 'Titles'), [5, 19, 20]);
-  assert.deepEqual(f([{ do: 'effect', clip: 5, id: 'grayscale' }]), [{ do: 'effect', clip: ['=5', '=20'], id: 'grayscale' }], 'the parts that are still there');
+  assert.deepEqual(f([{ do: 'effect', clip: 5, id: 'grayscale' }]), [{ do: 'effect', clip: [5, 20], id: 'grayscale' }], 'the parts that are still there');
+  assert.deepEqual(f([{ do: 'fade', clip: 19 }]), [{ do: 'fade', clip: 20 }], 'the only part that is left');
+  assert.throws(() => f([{ do: 'fade', clip: 5 }]), /#5 was cut in the meantime\. Its parts: #5 0:00–0:05, #20 0:05–0:16\./);
   assert.equal(news(base, 'Titles'), 'Meanwhile Cuts moved the film: what was at 0:08 is now at 0:05, what was at 0:13.48 is now at 0:08. Your times in this call were moved along. From now on use the new ones; clips that were cut have new ids.');
 
   // Calls written in one go know the same; the next answer of the model knows what it was told.
@@ -196,4 +198,26 @@ test('helpers at work at the same time stay in step when one of them shortens th
   assert.equal(news(cuts, 'Cuts'), '');
   assert.match(news(stand(''), ''), /^Meanwhile Cuts moved the film: [^.]*0:13\.48[^.]*\d\.$/);
   forget();
+});
+
+test('hearing: words and pauses, and the beat of music', () => {
+  // Speech at 16000 samples a second: a hum with breaks, over a little noise.
+  const rate = 16000;
+  const said = [[0.5, 2], [2.08, 3], [4.5, 6]];
+  let seed = 1;
+  const noise = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5) * 30;
+  const pcm = Int16Array.from({ length: 7 * rate }, (_, n) => (said.some(([a, b]) => n >= a * rate && n < b * rate) ? 9000 * Math.sin(n / 9) : 0) + noise());
+  const levels = loudness(pcm, rate);
+  const { quiet, loud, limit } = divide(levels);
+  assert.ok(quiet < limit && limit < loud, `${quiet} < ${limit} < ${loud}`);
+  assert.deepEqual(sounds(levels, limit), [[44, 312], [444, 612]], 'a gap inside a word is none, and words keep a little air');
+  assert.equal(divide(loudness(Int16Array.from({ length: 3 * rate }, (_, n) => 9000 * Math.sin(n / 9)), rate)).limit, null, 'a hum that never stops has no pauses');
+
+  // Music at 12800: a drum every half second, and a softer one in between.
+  const drum = (n, every, late = 0) => Math.exp(-(((n / 12800 - late) % every) + (n / 12800 < late ? every : 0)) * 30);
+  const music = Int16Array.from({ length: 12800 * 12 }, (_, n) => 12000 * drum(n, 0.5) * Math.sin(n / 12) + 3000 * drum(n, 0.5, 0.25) * Math.sin(n / 3));
+  const { pace, beats } = beat(music);
+  assert.ok(Math.abs(pace - 120) < 1, `${pace} per minute`);
+  assert.ok(beats.length > 20 && beats.slice(1).every((b) => Math.abs(b - Math.round(b * 2) / 2) < 0.03), beats.join(' '));
+  assert.equal(beat(Int16Array.from({ length: 12800 * 12 }, (_, n) => 9000 * Math.sin(n / 9))), null, 'a steady tone has no beat');
 });

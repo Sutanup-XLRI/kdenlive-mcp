@@ -108,7 +108,7 @@ export const selected = (tl, here) => {
 export async function resolveHere(c, args) {
   if (!/playhead|"selected"/.test(JSON.stringify(args))) return args;
   const here = await c.request('here');
-  const picked = selected(await readTimeline(c), here).map((i) => `=${i.id}`);
+  const picked = selected(await readTimeline(c), here).map((i) => i.id);
   const walk = (v, key) => {
     if (Array.isArray(v)) return v.flatMap((x) => (key === 'clip' && x === 'selected' ? walk(x, key) : [walk(x, key)]));
     if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x, k)]));
