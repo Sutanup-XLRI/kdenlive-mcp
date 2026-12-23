@@ -13,6 +13,7 @@ import { KdenliveError } from './bridge.mjs';
 import { scratch, tool } from './launch.mjs';
 import { freeName, mediaFolder } from './look.mjs';
 import { projectInfo } from './project.mjs';
+import { styled } from './styles.mjs';
 import { toFrames } from './time.mjs';
 
 const refuse = (m) => {
@@ -389,12 +390,14 @@ export function holds(frames, count) {
 export const page = (html, W, H) =>
   /<html[\s>]/i.test(html) ? html : `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;width:${W}px;height:${H}px;overflow:hidden;background:transparent;font-family:"Segoe UI",system-ui,sans-serif}</style></head><body>${html}</body></html>`;
 
-export async function graphic(c, { html, duration, name }, watch = () => {}) {
+export async function graphic(c, a, watch = () => {}) {
+  const { duration, name } = a;
   const { fps, W, H } = await projectInfo(c);
   const count = toFrames(duration ?? 4, fps);
   if (!(count >= 1)) refuse('graphic needs a duration.');
   if (count > fps * 60) refuse('A single graphic can be at most 60 seconds; make several.');
-  if (!html || !/[<]/.test(html)) refuse('graphic needs html: a page or fragment drawn for the full frame.');
+  const html = a.style ? styled(a, W, H, count / fps) : a.html;
+  if (!html || !/[<]/.test(html)) refuse('graphic needs a style, or html: a page or fragment drawn for the full frame.');
   const dir = scratch(crypto.randomUUID());
   fs.mkdirSync(dir, { recursive: true });
   const src = path.join(dir, 'graphic.html');

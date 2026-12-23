@@ -10,6 +10,7 @@ import { align, effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScen
 import { EASE } from './animate.mjs';
 import { freeName, mediaFolder } from './look.mjs';
 import { describeItem, drop, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
+import { above } from './room.mjs';
 import { fmt, toFrames } from './time.mjs';
 import { titleXml } from './title.mjs';
 
@@ -113,6 +114,18 @@ export class Editor {
     if (!hits) refuse(`There is no clip "${ref}" in the project bin.`);
     if (hits.length > 1) refuse(`"${ref}" could be ${hits.slice(0, 6).map((b) => `${b.id}: ${b.name}`).join(', ')}. Use the number.`);
     return hits[0];
+  }
+
+  // Where a title goes if nobody says: above the footage, on the lowest track that is free there.
+  over(o) {
+    const from = o.at === 'end' ? Math.max(0, ...this.tl.items.map((i) => i.end)) : this.t(o.at ?? 0);
+    return { from, track: above(this.tl, from, from + this.t(o.length ?? 4)) };
+  }
+
+  async upper(o) {
+    if (!this.over(o).track) await addTrack(this, { kind: 'video' });
+    const { from, track } = this.over(o);
+    return track ? { ...o, at: `${from}f`, track: `id:${track.id}` } : refuse('There is no video track left for the title.');
   }
 
   // --- the operations --------------------------------------------------------
@@ -568,7 +581,7 @@ const OPS = { place: 'place', cut: 'cut', trim: 'trim', move: 'move', delete: 'd
 // What the pointer says while an op is being done, and where it goes for it. Never raises: if an op
 // makes no sense, the op itself says so.
 export function scene(ed, o) {
-  if (o.do === 'title') o = { track: 'V2', length: 4, ...o, do: 'place', title: true };
+  if (o.do === 'title') o = { length: 4, ...o, do: 'place', title: true };
   if (o.do === 'cut' && Array.isArray(o.at)) o = { ...o, at: o.at[0] };
   const short = (x) => String(x).replace(/\s+/g, ' ').slice(0, 40);
   try {
@@ -577,8 +590,9 @@ export function scene(ed, o) {
     const on = (ref) => ed.track(ref).id;
     switch (o.do) {
       case 'place': {
-        const track = ed.track(o.track ?? 'V1');
-        const from = o.at === 'end' ? Math.max(0, ...track.items.map((i) => i.end)) : t(o.at ?? 0);
+        const over = o.title && o.track === undefined ? ed.over(o) : null;
+        const track = over ? (over.track ?? ed.tl.tracks[0]) : ed.track(o.track ?? 'V1');
+        const from = over ? over.from : o.at === 'end' ? Math.max(0, ...track.items.map((i) => i.end)) : t(o.at ?? 0);
         const src = ed.bin?.find((b) => b.id === String(o.clip));
         return { at: { track: track.id, from, to: from + len(src?.length ?? t(4)) }, say: o.title ? `title “${short(o.text)}”` : `placing ${short(src?.name ?? (o.file ? path.basename(o.file) : o.clip))}` };
       }
@@ -634,7 +648,7 @@ async function carryOut(ed, { ops, label, agent }, me) {
   if (files.length || titles.size) {
     const got = await ed.bring([...new Set([...files, ...titles.values()])]);
     ops = ops.map((o) => {
-      if (o.do === 'title') return { ...o, do: 'place', clip: got[titles.get(o)].id, track: o.track ?? 'V2', length: o.length ?? 4, title: true };
+      if (o.do === 'title') return { ...o, do: 'place', clip: got[titles.get(o)].id, length: o.length ?? 4, title: true };
       return o.file ? { ...o, clip: got[o.file].id } : o;
     });
   }
@@ -651,8 +665,9 @@ async function carryOut(ed, { ops, label, agent }, me) {
 
   await c.request('transaction', { label: label || names.join(', '), agent }, 10000, 20000);
   try {
-    for (const o of steps) {
+    for (let o of steps) {
       try {
+        if (o.title && o.track === undefined) o = await ed.upper(o);
         const now = crew.watched() && pace ? scene(ed, o) : null;
         if (now) {
           me.point(now.at, now.say, { pace });

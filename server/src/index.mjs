@@ -16,7 +16,8 @@ import { background, frames, render, renderStatus } from './look.mjs';
 import * as panel from './panel.mjs';
 import { backupOnce, describeBin, describeProject, projectInfo, projectName, resolveHere } from './project.mjs';
 import { INSTRUCTIONS } from './prompts.mjs';
-import { letGo, roomFor } from './room.mjs';
+import { complete, letGo, roomFor } from './room.mjs';
+import { STYLE_LIST, STYLE_NAMES } from './styles.mjs';
 import { fmt, toFrames } from './time.mjs';
 import { WINDOW, useWindow } from './window.mjs';
 
@@ -25,7 +26,7 @@ const VERSION = '1.1.0';
 const time = { type: ['number', 'string'] };
 const OPS = `Ops, in order. Times: seconds (12.5), "m:ss.cc", "h:mm:ss" or frames ("120f"). "playhead" = where the user is now. clip = id (8), "V1@12.5" (track@time), "last" (just placed) or "selected" (what the user has selected). [x] = optional.
 place {clip: bin id/name | file: full path, track, at: time|"end", [in, out | length], [only:"video"|"audio"], [room:"push"|"replace"]}
-title {text, at, [length=4, track="V2", position:"center"|"lower-third"|"top"|"bottom"|"upper-third"|%, size, font, color, align, box:color, outline, shadow:false, typewriter:frames per letter]}
+title {text, at, [length=4, track=next free one above the footage, position:"center"|"lower-third"|"top"|"bottom"|"upper-third"|%, size, font, color, align, box:color, outline, shadow:false, typewriter:frames per letter]}
 cut {at: time|[times], [track|clip]}  – default: all unlocked tracks
 trim {clip, [start], [end], [ripple]}  – new timeline start/end
 move {clip, [at|by], [track]}   slip {clip, by}   delete {clip|[clips], [ripple]}
@@ -72,12 +73,19 @@ const TOOLS = [
   {
     name: 'graphic',
     title: 'Make a motion graphic',
-    description:
-      'Draw a motion graphic as HTML/CSS/SVG/canvas, render it with a transparent background, and place it on an upper track. Only for what Kdenlive\'s own titles, effects and keyframes cannot do. The body is the full video frame in px. Animate with CSS animations, WAAPI or SMIL (they are stepped exactly), or define window.seek = (seconds) => {…} for canvas/JS. No network, no timers.',
+    description: `Animated text and graphics with a transparent background, placed on an upper track. A ready style is quickest and starts at once:
+${STYLE_LIST}
+"|" in text starts a new line. Colours, fonts and lengths have good defaults; set them only to fit the film. at = start; for sweep the cut itself.
+Only if no style fits, write html (HTML/CSS/SVG/canvas): the body is the full video frame in px. Animate with CSS, WAAPI or SMIL (stepped exactly), or define window.seek = (seconds) => {…}. No network, no timers.`,
     inputSchema: {
       type: 'object',
-      properties: { html: { type: 'string' }, duration: time, name: { type: 'string' }, at: time, track: { type: 'string', description: 'default V2' }, agent: { type: 'string' } },
-      required: ['html', 'duration', 'at'],
+      properties: {
+        name: { type: 'string', description: 'two or three words' }, at: time, duration: time, track: { type: 'string', description: 'default: the next free one above the footage' },
+        style: { type: 'string', enum: STYLE_NAMES }, text: { type: 'string' }, sub: { type: 'string' }, items: { type: 'array', items: { type: 'string' } },
+        color: { type: 'string' }, accent: { type: 'string' }, background: { type: 'string' }, font: { type: 'string' }, position: { type: 'string', description: 'such as "bottom left"' }, x: { type: 'number' }, y: { type: 'number' },
+        agent: { type: 'string' }, html: { type: 'string' },
+      },
+      required: ['at'],
     },
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
@@ -189,16 +197,16 @@ async function lookTool(a, me) {
 
 // Drawing can take longer than a chat waits for one answer, so it goes on by itself if it must.
 async function graphicTool(a, me) {
-  const name = a.name || 'graphic';
+  const name = a.name || (a.text ? String(a.text).replace(/\s*[|\n]\s*/g, ' ').slice(0, 40) : a.style) || 'graphic';
   const key = me.call || crypto.randomUUID();
   const job = background(`the graphic "${name}"`, async () => {
     try {
       const drawn = await withKdenlive(async (c) => {
-        a = await resolveHere(c, a);
-        const at = await roomFor(c, a, key);
+        a = complete({ ...(await resolveHere(c, a)), name }, (await projectInfo(c)).fps);
+        await safely(c);
+        const at = await roomFor(c, a, key, () => edit(c, { label: `track for ${name}`, agent: a.agent, ops: [{ do: 'add_track', kind: 'video' }] }, me));
         me.point(at, `drawing ${name}`);
         me.ghost(key, { name, at, progress: 0 });
-        await safely(c);
         const film = await graphic(c, a, (progress, image) => {
           me.ghost(key, { progress, image });
           me.say(`drawing ${name}`, progress);

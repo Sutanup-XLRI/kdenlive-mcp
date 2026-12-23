@@ -6,7 +6,7 @@ import { Editor, scene } from './edit.mjs';
 import { warm } from './graphic.mjs';
 import { frames } from './look.mjs';
 import { describeProject, projectInfo, resolveHere } from './project.mjs';
-import { letGo, roomFor } from './room.mjs';
+import { complete, letGo, roomFor } from './room.mjs';
 import { fmt, stretch } from './time.mjs';
 import { written } from './written.mjs';
 
@@ -66,12 +66,13 @@ class Draft {
     if (this.tool === 'edit') for (const o of (written(this.text).ops || []).slice(this.shown)) this.then((c) => this.op(c, o, this.shown++));
     if (this.tool === 'graphic' && !this.shown) {
       const a = written(this.text.slice(0, 4000));
-      if (a.at !== undefined && a.duration !== undefined && (a.name || a.style || a.html)) {
+      if (a.at !== undefined && (a.style || (a.duration !== undefined && (a.name || a.html)))) {
         this.shown = 1;
+        const name = a.name || a.style || 'a graphic';
         this.then(async (c) => {
-          const at = await roomFor(c, await resolveHere(c, a), this.call);
-          this.me.point(at, `designing ${a.name || a.style || 'a graphic'}`);
-          this.me.ghost(this.call, { name: a.name || a.style, at, progress: 0 });
+          const at = await roomFor(c, complete(await resolveHere(c, a), (await projectInfo(c)).fps), this.call);
+          this.me.point(at, `designing ${name}`);
+          this.me.ghost(this.call, { name, at, progress: 0 });
         });
       }
     }
