@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // MCP server: gives Claude hands inside the Kdenlive window the user is working in.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -7,6 +8,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { KdenliveError, connect, dialogText } from './bridge.mjs';
 import { findEffects } from './catalog.mjs';
+import * as crew from './crew.mjs';
 import { edit } from './edit.mjs';
 import { graphic } from './graphic.mjs';
 import { open, sweepScratch } from './launch.mjs';
@@ -132,6 +134,7 @@ const place = (c) => `${c.info.pid} ${c.info.timeline} ${projectName(c)}`;
 async function withKdenlive(f, { changes = false } = {}) {
   const c = await connect();
   try {
+    await crew.join(c.inst);
     if (!c.info.enabled) refuse('The user has switched Claude off in Kdenlive (the Claude button in the toolbar). Ask them to switch it on.');
     if (changes && seen && seen !== place(c)) refuse(`Another project or sequence is in front now: ${projectName(c)}. Nothing was changed. Read it with timeline, and check with the user if this is not what they meant.`);
     seen ??= place(c);
@@ -155,8 +158,9 @@ const andCopy = (text) => {
 
 const seconds = (args, fps, name, fallback) => (args[name] === undefined ? fallback : toFrames(args[name], fps));
 
-async function readTimelineTool(a) {
+async function readTimelineTool(a, me) {
   return withKdenlive(async (c) => {
+    await crew.calm();
     seen = place(c);
     const wantBin = a.bin !== false;
     const p = wantBin ? await readProject(c) : await projectInfo(c);
@@ -165,6 +169,7 @@ async function readTimelineTool(a) {
     const out = [`${projectName(c)}${c.info.modified ? ' (unsaved changes)' : ''}: ${p.W}x${p.H}, ${+p.fps.toFixed(3)} fps, length ${fmt(end, p.fps)}`];
     const here = await c.request('here');
     const picked = selected(tl, here);
+    me.point(picked.length ? { clips: picked.map((i) => i.id) } : { from: here.playhead ?? 0, to: here.playhead ?? 0 }, 'reading the timeline');
     out.push(`The user's playhead is at ${fmt(here.playhead ?? 0, p.fps)}, selected: ${picked.slice(0, 20).map((i) => `#${i.id} ${i.name}`).join(', ') || 'nothing'}${picked.length > 20 ? ` …${picked.length - 20} more` : ''}, in/out zone ${fmt(here.zone[0], p.fps)}–${fmt(here.zone[1], p.fps)}`);
     out.push(describeTimeline(tl, p.fps, { from: seconds(a, p.fps, 'from', 0), to: seconds(a, p.fps, 'to', Infinity) }));
     const guides = await c.request('model', { object: 'guides', numbered: { text: 257, frame: 259 }, depth: 0 }).catch(() => []);
@@ -178,15 +183,19 @@ async function readTimelineTool(a) {
   });
 }
 
-async function editTool(a) {
+async function editTool(a, me) {
   return withKdenlive(async (c) => {
     await safely(c);
-    return andCopy((await edit(c, await resolveHere(c, a))).join('\n'));
+    const lines = await edit(c, await resolveHere(c, a), me);
+    me.did = a.label || `${lines.length} change${lines.length > 1 ? 's' : ''}`;
+    return andCopy(lines.join('\n'));
   }, { changes: true });
 }
 
-async function lookTool(a) {
+async function lookTool(a, me) {
   return withKdenlive(async (c) => {
+    me.point({ part: 'monitor' }, a.at?.length ? `looking at ${a.at.slice(0, 3).join(', ')}${a.at.length > 3 ? '…' : ''}` : 'looking at the window');
+    await crew.calm();
     if (a.window || !a.at?.length) {
       const r = await c.request('screenshot', { what: 'window', max_width: a.width ?? 1400 }, 20000);
       return [{ type: 'image', data: r.png ?? r.data, mimeType: 'image/png' }];
@@ -197,26 +206,68 @@ async function lookTool(a) {
   });
 }
 
+// Places on the timeline that belong to graphics still being drawn.
+const reserved = new Map();
+
+// Finds out where a graphic goes before it is drawn, not after.
+async function roomFor(c, a) {
+  const { fps } = await projectInfo(c);
+  const tl = await readTimeline(c);
+  const length = toFrames(a.duration, fps);
+  const start = (t) => (a.at === 'end' ? Math.max(0, ...(t?.items ?? tl.items).map((i) => i.end)) : toFrames(a.at ?? 0, fps));
+  const taken = (t, from) => t.items.find((i) => i.start < from + length && i.end > from) || [...reserved.values()].find((r) => r.track === t.id && r.from < from + length && r.to > from);
+  const spot = (t, from) => ({ track: t.id, from, to: from + length });
+  if (a.track !== undefined) {
+    const t = tl.tracks.find((x) => x.tag?.toLowerCase() === String(a.track).toLowerCase()) || tl.tracks.find((x) => x.name && x.name.toLowerCase() === String(a.track).toLowerCase());
+    if (!t || t.audio) refuse(`There is no video track "${a.track}". Tracks: ${tl.tracks.map((x) => x.tag).join(', ')}.`);
+    const from = start(t);
+    const there = taken(t, from);
+    if (there || t.locked) refuse(t.locked ? `${t.tag} is locked.` : `${t.tag} is not free from ${fmt(from, fps)} to ${fmt(from + length, fps)}: ${there.name} is there. Leave track out to use the next free one, or choose another time.`);
+    return spot(t, from);
+  }
+  // The lowest free track above the footage.
+  const video = tl.tracks.filter((t) => !t.audio).reverse();
+  const from = start();
+  const t = (video.length > 1 ? video.slice(1) : video).find((x) => !x.locked && !taken(x, from));
+  return t ? spot(t, from) : refuse(`No upper video track is free from ${fmt(from, fps)} to ${fmt(from + length, fps)}. Add one first: edit {do:"add_track", kind:"video"}.`);
+}
+
 // Drawing can take longer than a chat waits for one answer, so it goes on by itself if it must.
-async function graphicTool(a) {
-  const job = background(`the graphic "${a.name || 'graphic'}"`, async () => {
-    const drawn = await withKdenlive(async (c) => {
-      await safely(c);
-      a = await resolveHere(c, a);
-      return graphic(c, a);
-    }, { changes: true });
+async function graphicTool(a, me) {
+  const name = a.name || 'graphic';
+  const key = crypto.randomUUID();
+  const job = background(`the graphic "${name}"`, async () => {
     try {
-      const lines = await withKdenlive((c) => edit(c, { label: a.name || 'motion graphic', agent: a.agent, ops: [{ do: 'place', file: drawn.file, track: a.track ?? 'V2', at: a.at, length: `${drawn.frames}f` }] }), { changes: true });
-      return `${lines.join('\n')}\nSaved as ${drawn.file}, with its .html source beside it.`;
-    } catch (e) {
-      e.message += ` The graphic itself is ready: ${drawn.file}. Place it with edit {do:"place", file:…} somewhere free, or on another track.`;
-      throw e;
+      const drawn = await withKdenlive(async (c) => {
+        a = await resolveHere(c, a);
+        const at = await roomFor(c, a);
+        reserved.set(key, { ...at, name });
+        me.point(at, `drawing ${name}`);
+        me.ghost(key, { name, at, progress: 0 });
+        await safely(c);
+        return graphic(c, a, (progress, image) => {
+          me.ghost(key, { progress, image });
+          me.say(`drawing ${name}`, progress);
+        });
+      }, { changes: true });
+      const at = reserved.get(key);
+      try {
+        const lines = await withKdenlive((c) => edit(c, { label: name, agent: a.agent, ops: [{ do: 'place', file: drawn.file, track: `id:${at.track}`, at: `${at.from}f`, length: `${drawn.frames}f` }] }, me), { changes: true });
+        me.did = name;
+        return `${lines.join('\n')}\nSaved as ${drawn.file}, with its .html source beside it.`;
+      } catch (e) {
+        e.message += ` The graphic itself is ready: ${drawn.file}. Place it with edit {do:"place", file:…} somewhere free, or on another track.`;
+        throw e;
+      }
+    } finally {
+      reserved.delete(key);
+      me.unghost(key);
     }
   });
   return andCopy(await job);
 }
 
-async function kdenliveTool(a) {
+async function kdenliveTool(a, me) {
   if (a.do === 'open') {
     const { info, notes } = await open(a.path);
     seen = null;
@@ -237,6 +288,9 @@ async function kdenliveTool(a) {
     }
   }
   return withKdenlive(async (c) => {
+    const doing = { save: 'saving the project', undo: 'undoing', redo: 'redoing', find: `looking up “${a.text}”`, import: 'adding files', render: 'rendering a test' }[a.do];
+    if (doing) me.point(a.do === 'import' ? { part: 'bin' } : a.do === 'render' ? { part: 'monitor' } : undefined, doing);
+    if (a.do === 'undo' || a.do === 'redo') await crew.calm();
     switch (a.do) {
       case 'save': {
         if (a.path) {
@@ -318,11 +372,16 @@ const HANDLERS = { timeline: readTimelineTool, edit: editTool, look: lookTool, g
 const server = new Server({ name: 'kdenlive', version: VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+  let me;
   try {
     const f = HANDLERS[params.name] || refuse(`Unknown tool ${params.name}.`);
-    const r = await f(params.arguments || {});
+    const a = params.arguments || {};
+    me = crew.as(a.agent, params._meta?.['claudecode/toolUseId']);
+    const r = await f(a, me);
+    me.idle(true);
     return { content: typeof r === 'string' ? [{ type: 'text', text: r }] : r };
   } catch (e) {
+    me?.idle(false);
     if (process.env.KDENLIVE_MCP_DEBUG) console.error(e);
     return { isError: true, content: [{ type: 'text', text: e.message || String(e) }] };
   }

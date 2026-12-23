@@ -2,6 +2,7 @@
 // that is not what was asked; the caller then puts everything back.
 import fs from 'node:fs';
 import path from 'node:path';
+import * as crew from './crew.mjs';
 import { animate } from './animate.mjs';
 import { KdenliveError } from './bridge.mjs';
 import { isAnimated } from './catalog.mjs';
@@ -41,6 +42,8 @@ export class Editor {
 
   track(ref) {
     const s = String(ref);
+    const known = this.tl.tracks.find((x) => s === `id:${x.id}`);
+    if (known) return known;
     const t = this.tl.tracks.find((x) => x.tag?.toLowerCase() === s.toLowerCase()) || this.tl.tracks.find((x) => x.name && x.name.toLowerCase() === s.toLowerCase());
     if (!t) refuse(`There is no track "${ref}". Tracks: ${this.tl.tracks.map((x) => x.tag + (x.name ? ` "${x.name}"` : '')).join(', ')}.`);
     return t;
@@ -559,12 +562,65 @@ const settings = (e) => Object.entries(e.props).filter(([k]) => !k.startsWith('k
 
 const OPS = { place: 'place', cut: 'cut', trim: 'trim', move: 'move', delete: 'delete', remove: 'remove', gap: 'gap', slip: 'slip', speed: 'speed', fade: 'fade', crossfade: 'crossfade', enable: 'enable', track: 'track_set', marker: 'marker', animate: 'animate', transform: 'transform', effect: 'effect', volume: 'volume' };
 
+// What the pointer says while an op is being done, and where it goes for it. Never raises: if an op
+// makes no sense, the op itself says so.
+function scene(ed, o) {
+  const short = (x) => String(x).replace(/\s+/g, ' ').slice(0, 40);
+  try {
+    const t = (v) => ed.t(v);
+    const len = (x) => (o.length !== undefined ? t(o.length) : o.out !== undefined ? t(o.out) - t(o.in ?? 0) : x);
+    const on = (ref) => ed.track(ref).id;
+    switch (o.do) {
+      case 'place': {
+        const track = ed.track(o.track ?? 'V1');
+        const from = o.at === 'end' ? Math.max(0, ...track.items.map((i) => i.end)) : t(o.at ?? 0);
+        const src = ed.bin?.find((b) => b.id === String(o.clip));
+        return { at: { track: track.id, from, to: from + len(src?.length ?? t(4)) }, say: o.title ? `title “${short(o.text)}”` : `placing ${short(src?.name ?? o.clip)}` };
+      }
+      case 'cut': {
+        const f = t(o.at);
+        const track = o.clip !== undefined ? ed.clip(o.clip).track : o.track !== undefined && !Array.isArray(o.track) ? on(o.track) : -1;
+        return { at: { track, from: f, to: f }, say: `cutting at ${ed.show(f)}` };
+      }
+      case 'remove':
+        return { at: { from: t(o.from), to: t(o.to) }, say: `taking out ${ed.show(t(o.from))}–${ed.show(t(o.to))}` };
+      case 'gap':
+        return { at: { track: o.track !== undefined ? on(o.track) : -1, from: t(o.at), to: t(o.at) }, say: `making room at ${ed.show(t(o.at))}` };
+      case 'marker':
+        return { at: { from: t(o.at), to: t(o.at) }, say: o.delete ? 'removing a marker' : `marker “${short(o.text ?? '')}”` };
+      case 'track':
+        return { at: { track: on(o.track), from: 0, to: 0 }, say: 'setting up the track' };
+      case 'add_track':
+        return { say: 'adding a track' };
+      default: {
+        const clips = list(o.clip).map((r) => ed.clip(r));
+        const name = clips.length > 1 ? `${clips.length} clips` : short(clips[0]?.name ?? '');
+        const doing = { trim: 'trimming', move: 'moving', slip: 'slipping', delete: 'deleting', speed: 'changing the speed of', fade: 'fading', crossfade: 'cross-fading', enable: o.on ? 'switching on' : 'switching off', animate: 'animating', transform: 'placing', volume: 'setting the volume of' }[o.do];
+        return { at: clips.length ? { clips: clips.map((i) => i.id) } : { track: on(o.track), from: 0, to: 0 }, say: o.do === 'effect' ? `${o.remove ? 'removing' : 'setting'} ${o.id}` : `${doing} ${name}` };
+      }
+    }
+  } catch {
+    return { say: o.title ? 'title' : o.do };
+  }
+}
+
 /** Run a list of edits as one undo step. All of them happen, or none. */
-export async function edit(c, { ops, label, agent }) {
+export async function edit(c, { ops, label, agent }, me = crew.as(agent)) {
   if (!Array.isArray(ops) || !ops.length) refuse('edit needs a list of ops.');
   const bad = ops.find((o) => !(o?.do in OPS) && o?.do !== 'title' && o?.do !== 'add_track');
   if (bad) refuse(`Unknown op "${bad.do}". Ops: ${[...Object.keys(OPS), 'title', 'add_track'].join(', ')}.`);
   const ed = await Editor.on(c);
+  if (crew.watched()) {
+    await ed.read();
+    const first = scene(ed, ops[0].do === 'title' ? { track: 'V2', length: 4, ...ops[0], do: 'place', title: true } : ops[0].do === 'cut' ? { ...ops[0], at: list(ops[0].at)[0] } : ops[0]);
+    me.point(first.at, first.say);
+  }
+  return crew.inTurn(() => carryOut(ed, { ops, label, agent }, me));
+}
+
+async function carryOut(ed, { ops, label, agent }, me) {
+  const { c } = ed;
+  const names = ops.map((o) => o.do);
 
   // Files and titles go into the bin first: Kdenlive reads those in the background.
   const files = ops.filter((o) => o.do === 'place' && o.file).map((o) => o.file);
@@ -582,20 +638,34 @@ export async function edit(c, { ops, label, agent }) {
   const free = await c.call('model', 'normalEdit');
   if (!free) refuse('Kdenlive is in Overwrite or Insert mode, where edits push or erase clips. Ask the user to switch the timeline back to Normal Mode.');
 
-  await c.request('transaction', { label: label || ops.map((o) => (o.title ? 'title' : o.do)).join(', '), agent }, 10000);
+  // Each op is a step the user can follow: the pointer goes there, then it happens. Kdenlive stands
+  // still during an edit, so it is given a moment in between to draw.
+  const steps = ops.flatMap((o, n) => (o.do === 'cut' && Array.isArray(o.at) ? o.at.map((at) => ({ ...o, at, n })) : [{ ...o, n }]));
+  if (steps.length < ops.length) refuse('cut needs "at".');
+  let pace = Math.round(Math.min(240, Math.max(40, 1400 / steps.length)) / (crew.othersWait() ? 2 : 1));
+
+  await c.request('transaction', { label: label || names.join(', '), agent }, 10000, 20000);
   try {
-    for (const [n, o] of ops.entries()) {
+    for (const o of steps) {
       try {
+        const now = crew.watched() && pace ? scene(ed, o) : null;
+        if (now) {
+          me.point(now.at, now.say, { pace });
+          await c.send('action', { name: 'claude_show' }).catch(() => (pace = 0));
+        }
+        const before = ed.touched.size;
         if (o.do === 'add_track') await addTrack(ed, o);
         else await ed[OPS[o.do]](o);
         if (o.title && (o.in !== undefined || o.out !== undefined || o.zoom || o.keys)) refuse('Give a title its motion in "animate".');
         if (o.animate) await ed.animate({ ...o.animate, clip: o.do === 'place' ? 'last' : o.clip });
+        if (now) me.click(o.do !== 'cut' && ed.touched.size > before ? { clips: [...ed.touched].slice(before) } : now.at);
       } catch (e) {
-        if (ops.length > 1) e.message = `Op ${n + 1} (${o.title ? 'title' : o.do}): ${e.message}`;
+        if (ops.length > 1) e.message = `Op ${o.n + 1} (${o.title ? 'title' : o.do}): ${e.message}`;
         throw e;
       }
     }
-    await c.send('commit', { where: { clips: [...ed.touched] } });
+    // The bridge shows a name tag of its own where there is no panel to do it better.
+    await c.send('commit', crew.watched() ? {} : { where: { clips: [...ed.touched] } });
   } catch (e) {
     await c.send('rollback', {}, 10000).catch(() => {});
     e.message += e.code === 'gone' ? ' Kdenlive offers to recover the project when it is opened again.' : ' The timeline is unchanged.';
