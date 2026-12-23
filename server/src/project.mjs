@@ -159,6 +159,40 @@ export function describeTimeline(tl, fps, { from = 0, to = Infinity, limit = 160
 
 export const describeBin = (bin, fps) => bin.map((b) => `  ${b.id}: ${b.name} (${b.kind}${b.length ? ', ' + fmt(b.length, fps) : ''})`).join('\n');
 
+/** The open project in words. With `room` (characters), a long one is told around the playhead only. */
+export async function describeProject(c, { from = 0, to = Infinity, bin = true, room = Infinity } = {}) {
+  const p = bin ? await readProject(c) : await projectInfo(c);
+  const { fps } = p;
+  const [tl, here, guides] = [await readTimeline(c), await c.request('here'), await c.request('model', { object: 'guides', numbered: { text: 257, frame: 259 }, depth: 0 }).catch(() => [])];
+  const show = (f) => fmt(f, fps);
+  const end = Math.max(0, ...tl.items.map((i) => i.end));
+  const picked = selected(tl, here);
+  const marks = (guides || []).filter((g) => Number.isFinite(g.frame));
+  const media = (p.bin || []).filter((b) => b.kind !== 'sequence');
+  const some = (all, n, f, sep = ', ') => all.slice(0, n).map(f).join(sep) + (all.length > n ? `${sep}…${all.length - n} more` : '');
+  const tell = (a, b, most) =>
+    [
+      `${projectName(c)}${c.info.modified ? ' (unsaved changes)' : ''}: ${p.W}x${p.H}, ${+fps.toFixed(3)} fps, length ${show(end)}`,
+      describeTimeline(tl, fps, { from: a, to: b }),
+      marks.length ? `Markers: ${some(marks, most, (g) => `${show(g.frame)} "${g.text}"`)}` : '',
+      bin ? `Bin:${media.length ? '\n' + some(media, most * 2, (b) => describeBin([b], fps), '\n') : ' empty'}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  let project = tell(from, to, 60);
+  for (let reach = 180; project.length > room && reach > 5; reach /= 2) {
+    const near = [Math.max(0, here.playhead - reach * fps), here.playhead + reach * fps];
+    project = `${tell(...near, 20)}\n(Only ${show(near[0])}–${show(Math.min(end, near[1]))} is listed here; timeline shows the rest.)`;
+  }
+  return {
+    here: `The user's playhead is at ${show(here.playhead ?? 0)}, selected: ${picked.length ? some(picked, 20, (i) => `#${i.id} ${i.name}`) : 'nothing'}, in/out zone ${show(here.zone[0])}–${show(here.zone[1])}`,
+    project,
+    picked: picked.map((i) => i.id),
+    playhead: here.playhead ?? 0,
+    fps,
+  };
+}
+
 export const projectName = (c) => (c.info.window || '').split(/\s*\[\*\]|\s+\/\s/)[0].trim() || 'Untitled';
 
 // One safety copy of the project before Claude first touches it in a session.

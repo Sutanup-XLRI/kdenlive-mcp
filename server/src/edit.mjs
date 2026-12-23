@@ -5,8 +5,8 @@ import path from 'node:path';
 import * as crew from './crew.mjs';
 import { animate } from './animate.mjs';
 import { KdenliveError } from './bridge.mjs';
-import { isAnimated } from './catalog.mjs';
-import { effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
+import { animated, isAnimated } from './catalog.mjs';
+import { align, effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
 import { EASE } from './animate.mjs';
 import { freeName, mediaFolder } from './look.mjs';
 import { describeItem, drop, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
@@ -416,7 +416,10 @@ export class Editor {
   async change(i, f) {
     const { xml, scene } = await this.stack(i);
     const r = f(scene);
-    for (const e of scene.effects) if (e.off) e.props.disable = '1';
+    for (const e of scene.effects) {
+      if (e.off) e.props.disable = '1';
+      align(e.props, animated(this.c.inst.exe, e.attrs.id), scene.in);
+    }
     await this.c.request('effects', { item: i.id, xml: writeScene(xml, scene) });
     return { r, now: (await this.stack(i)).scene };
   }
@@ -564,7 +567,9 @@ const OPS = { place: 'place', cut: 'cut', trim: 'trim', move: 'move', delete: 'd
 
 // What the pointer says while an op is being done, and where it goes for it. Never raises: if an op
 // makes no sense, the op itself says so.
-function scene(ed, o) {
+export function scene(ed, o) {
+  if (o.do === 'title') o = { track: 'V2', length: 4, ...o, do: 'place', title: true };
+  if (o.do === 'cut' && Array.isArray(o.at)) o = { ...o, at: o.at[0] };
   const short = (x) => String(x).replace(/\s+/g, ' ').slice(0, 40);
   try {
     const t = (v) => ed.t(v);
@@ -575,7 +580,7 @@ function scene(ed, o) {
         const track = ed.track(o.track ?? 'V1');
         const from = o.at === 'end' ? Math.max(0, ...track.items.map((i) => i.end)) : t(o.at ?? 0);
         const src = ed.bin?.find((b) => b.id === String(o.clip));
-        return { at: { track: track.id, from, to: from + len(src?.length ?? t(4)) }, say: o.title ? `title “${short(o.text)}”` : `placing ${short(src?.name ?? o.clip)}` };
+        return { at: { track: track.id, from, to: from + len(src?.length ?? t(4)) }, say: o.title ? `title “${short(o.text)}”` : `placing ${short(src?.name ?? (o.file ? path.basename(o.file) : o.clip))}` };
       }
       case 'cut': {
         const f = t(o.at);
@@ -612,7 +617,7 @@ export async function edit(c, { ops, label, agent }, me = crew.as(agent)) {
   const ed = await Editor.on(c);
   if (crew.watched()) {
     await ed.read();
-    const first = scene(ed, ops[0].do === 'title' ? { track: 'V2', length: 4, ...ops[0], do: 'place', title: true } : ops[0].do === 'cut' ? { ...ops[0], at: list(ops[0].at)[0] } : ops[0]);
+    const first = scene(ed, ops[0]);
     me.point(first.at, first.say);
   }
   return crew.inTurn(() => carryOut(ed, { ops, label, agent }, me));

@@ -5,7 +5,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HOME, KdenliveError, connect, instances } from './bridge.mjs';
+import { HOME, KdenliveError, OWN, connect, instances } from './bridge.mjs';
+import { callingChat } from './chat.mjs';
+import { panelArgs } from './prompts.mjs';
+import { fetchNode, findNode } from './runtime.mjs';
 
 const WIN = process.platform === 'win32';
 const EXE = WIN ? '.exe' : '';
@@ -82,27 +85,108 @@ function readJson(f) {
   }
 }
 
-// Kdenlive must be able to read the plugin outside Claude's own (possibly sandboxed) folder,
-// and a running Kdenlive keeps its copy locked, so every build gets a folder of its own.
-export function installBridge() {
-  const name = WIN ? 'claudebridge.dll' : 'claudebridge.so';
-  const rel = path.join('plugins', WIN ? 'win32' : 'linux', 'generic', name);
+// Written beside its place and then moved there, so that nobody reads half of it.
+function put(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const part = `${file}.${process.pid}.part`;
+  fs.writeFileSync(part, data);
+  try {
+    fs.renameSync(part, file);
+  } catch (e) {
+    fs.rmSync(part, { force: true }); // in use right now
+    if (!exists(file)) throw e;
+  }
+}
+
+const hash = (...data) => data.reduce((h, d) => h.update(d), crypto.createHash('sha256')).digest('hex').slice(0, 12);
+
+// What runs inside Kdenlive: the bridge that does the work, and the chat with the pointers.
+export const PLUGINS = 'claudebridge,claudepanel';
+
+// Kdenlive must be able to read them outside Claude's own (possibly sandboxed) folder, and a
+// running Kdenlive keeps its copies locked, so every build gets a folder of its own.
+export function installPlugins() {
+  const names = PLUGINS.split(',').map((n) => n + (WIN ? '.dll' : '.so'));
+  const rel = path.join('plugins', WIN ? 'win32' : 'linux', 'generic');
   const src = [path.join(here, rel), path.join(here, '..', rel)].find(exists);
-  if (!src) throw new KdenliveError('broken_install', 'The bridge plugin is missing from the extension. Reinstall it.');
-  const data = fs.readFileSync(src);
-  const dir = path.join(HOME, 'bridge', crypto.createHash('sha256').update(data).digest('hex').slice(0, 12));
-  const dst = path.join(dir, 'generic', name);
-  if (!exists(dst) || fs.statSync(dst).size !== data.length) {
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.writeFileSync(dst, data);
+  if (!src || !exists(path.join(src, names[0]))) throw new KdenliveError('broken_install', 'The add-on for Kdenlive is missing from the extension. Reinstall it.');
+  const files = names.filter((n) => exists(path.join(src, n))).map((n) => [n, fs.readFileSync(path.join(src, n))]);
+  const dir = path.join(HOME, 'bridge', hash(...files.map(([, d]) => d)));
+  for (const [n, data] of files) {
+    const dst = path.join(dir, 'generic', n);
+    if (!exists(dst) || fs.statSync(dst).size !== data.length) put(dst, data);
   }
   return dir;
 }
 
+// ---- the chat beside Kdenlive
+
+// Claude Desktop's own list of tools, where the user may have more than connectors. Its place is
+// given as other programs see it: the Store version of Claude Desktop keeps it somewhere else.
+function desktopConfig() {
+  const e = process.env;
+  const roots = [];
+  if (WIN) {
+    const packages = e.LOCALAPPDATA && path.join(e.LOCALAPPDATA, 'Packages');
+    for (const p of exists(packages) ? fs.readdirSync(packages) : []) if (/^Claude_/.test(p)) roots.push(path.join(packages, p, 'LocalCache', 'Roaming', 'Claude'));
+    if (e.APPDATA) roots.push(path.join(e.APPDATA, 'Claude'));
+  } else {
+    roots.push(path.join(e.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'Claude'));
+  }
+  return roots.map((r) => path.join(r, 'claude_desktop_config.json')).filter(exists).slice(0, 1);
+}
+
+// The panel starts these same tools for its own chat, from a copy that stays when Claude Desktop
+// updates or moves the extension.
+function serverCopy() {
+  const data = fs.readFileSync(fileURLToPath(import.meta.url));
+  const file = path.join(HOME, 'server', hash(data), 'index.mjs');
+  if (!exists(file) || fs.statSync(file).size !== data.length) put(file, data);
+  return file;
+}
+
+const panelFile = path.join(HOME, 'panel.json');
+
+/** Everything the panel needs to start Claude. `chat` is the one that opens Kdenlive now. */
+async function setPanel(chat) {
+  if (OWN) return;
+  const node = await findNode();
+  const { opened, session, brief, folder } = readJson(panelFile) || {};
+  const env = process.env.KDENLIVE_PATH && !process.env.KDENLIVE_PATH.startsWith('${') ? { KDENLIVE_PATH: process.env.KDENLIVE_PATH } : {};
+  const ran = process.env.CLAUDE_CODE_EXECPATH;
+  put(
+    panelFile,
+    JSON.stringify(
+      {
+        ...(exists(ran) && /claude(\.exe)?$/i.test(ran) ? { claude: ran } : {}),
+        // Without a Node.js on this computer the panel waits: one is on its way.
+        ...(node ? { server: { type: 'stdio', command: node, args: [serverCopy()], env, alwaysLoad: true } } : {}),
+        configs: desktopConfig(),
+        args: panelArgs(),
+        ...(chat ? { opened: Math.floor(Date.now() / 1000), ...chat } : { opened, session, brief, folder }),
+      },
+      null,
+      1,
+    ),
+  );
+  if (!node) {
+    fetching ??= fetchNode().then(() => setPanel(), () => (fetching = null));
+  }
+}
+let fetching = null;
+
+/** After an update of the extension: the shortcut on the desktop then starts the new version too. */
+export async function prepare() {
+  const exe = readJson(path.join(HOME, 'kdenlive.json'))?.exe;
+  if (OWN || !exists(exe)) return;
+  if (WIN) writeLauncher(exe, installPlugins());
+  await setPanel();
+}
+
 function writeLauncher(exe, plugins) {
   const cmd = path.join(HOME, 'Kdenlive with Claude.cmd');
-  const text = ['@echo off', 'chcp 65001 >nul', `set "QT_PLUGIN_PATH=${plugins}"`, 'set "QT_QPA_GENERIC_PLUGINS=claudebridge"', 'echo started> "%~dp0started.txt"', `cd /d "${path.dirname(exe)}"`, `start "" "${exe}" %*`, ''].join('\r\n');
-  fs.writeFileSync(cmd, text);
+  const text = ['@echo off', 'chcp 65001 >nul', `set "QT_PLUGIN_PATH=${plugins}"`, `set "QT_QPA_GENERIC_PLUGINS=${PLUGINS}"`, 'echo started> "%~dp0started.txt"', `cd /d "${path.dirname(exe)}"`, `start "" "${exe}" %*`, ''].join('\r\n');
+  put(cmd, text);
   return cmd;
 }
 
@@ -128,12 +212,17 @@ async function makeShortcut(cmd, exe) {
 
 function cleanEnv(extra) {
   const env = { ...process.env, ...extra };
-  for (const k of Object.keys(env)) if (/^(ELECTRON_|NODE_|CHROME_)/i.test(k)) delete env[k];
+  for (const k of Object.keys(env)) if (/^(ELECTRON_|NODE_|CHROME_|CLAUDE(?!_CONFIG_DIR$))/i.test(k)) delete env[k];
   return env;
 }
 
-export async function open(project) {
+export async function open(project, said) {
   if (project && !exists(project)) throw new KdenliveError('no_file', `There is no project at ${project}.`);
+  const asked = Date.now();
+  const chat = () => {
+    const found = OWN ? null : callingChat(asked);
+    return { ...found, brief: said || '' }; // Claude's own words, for a chat that is not kept here
+  };
   let c = await connect().catch((e) => {
     if (e.code === 'not_connected') return null;
     throw e;
@@ -144,11 +233,12 @@ export async function open(project) {
       throw new KdenliveError('without_bridge', 'Kdenlive is already open, but it was started the ordinary way, without the Claude button. Ask the user to save and close it, then call this again. (Opening it from the "Kdenlive + Claude" desktop shortcut avoids this.)');
     }
     const exe = await findKdenlive();
-    const plugins = installBridge();
+    const plugins = installPlugins();
     fs.mkdirSync(HOME, { recursive: true });
+    await setPanel(chat());
     fs.writeFileSync(path.join(HOME, 'kdenlive.json'), JSON.stringify({ exe }));
     const started = path.join(HOME, 'started.txt'); // written by the launcher
-    const env = { QT_PLUGIN_PATH: plugins, QT_QPA_GENERIC_PLUGINS: 'claudebridge' };
+    const env = { QT_PLUGIN_PATH: plugins, QT_QPA_GENERIC_PLUGINS: PLUGINS };
     const direct = () => spawn(exe, [], { detached: true, stdio: 'ignore', cwd: path.dirname(exe), env: cleanEnv(env) }).unref();
     if (WIN) {
       fs.rmSync(started, { force: true });
@@ -178,9 +268,11 @@ export async function open(project) {
         direct();
       }
     }
-    if (!c) throw new KdenliveError('slow_start', 'Kdenlive was started but has not finished opening. If it shows its welcome screen or a question, the user has to choose there first. Then try again.');
+    if (!c) throw new KdenliveError('slow_start', 'Kdenlive was started but has not finished opening. It may be waiting for the user: at its welcome screen, or, if it was not closed properly last time, at the question "Kdenlive crashed on last start", where "Start Normally" is right. Tell the user, then try again.');
   }
   try {
+    // By now the chat that asked has been written down, if it was not before.
+    if (!OWN) await setPanel(chat());
     for (let i = 0; i < 40 && !c.info.ready && !c.info.dialog; i++) {
       await sleep(500);
       c.info = await c.send('ping', {}, 25000);

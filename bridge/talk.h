@@ -1030,14 +1030,13 @@ private:
 };
 
 // One choice among several, with a word on what it means.
-class Choice : public QAbstractButton
+class Choice : public Words
 {
 public:
     Choice(const QString &text, const QString &about, QWidget *parent, Icon icon = Icon::None)
-        : QAbstractButton(parent)
+        : Words(text, parent)
         , m_icon(icon)
     {
-        setText(text);
         setCursor(Qt::PointingHandCursor);
         setAttribute(Qt::WA_Hover);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);

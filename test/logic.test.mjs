@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { animate } from '../server/src/animate.mjs';
-import { effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
-import { fmt, toFrames } from '../server/src/time.mjs';
+import { align, effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
+import { fmt, stretch, toFrames } from '../server/src/time.mjs';
 import { titleXml } from '../server/src/title.mjs';
+import { written } from '../server/src/written.mjs';
 
 const clip = (o = {}) => ({ in: 50, length: 100, W: 1920, H: 1080, frames: (t) => toFrames(t, 25), asSeconds: (f) => f / 25, ...o });
 
@@ -76,4 +77,39 @@ test('switched-off effects are found in the project file', () => {
   assert.deepEqual(at(75), [false, true]);
   assert.equal(at(30), null);
   assert.equal(effectsOff(xml + xml.replace('>1<', '>0<'), 25, { start: 25, duration: 50, binId: 4, ids: ['blur', 'grey'] }), null);
+});
+
+test('the keyframes of one effect line up', () => {
+  const props = { rect: '0=0 0 100 100 1;10$=50 0 100 100 1;20=50 0 100 100 0', rotation: '0', name: '0=a', level: '5|=1;20=3' };
+  align(props, [{ name: 'rect' }, { name: 'rotation' }, { name: 'rotate_anchor', fallback: '0.5 0.5' }, { name: 'name' }, { name: 'level' }, { name: 'gone' }], 0);
+  assert.equal(props.rotation, '0=0;5=0;10=0;20=0');
+  assert.equal(props.rotate_anchor, '0=0.5 0.5;5=0.5 0.5;10=0.5 0.5;20=0.5 0.5');
+  assert.equal(props.rect, '0=0 0 100 100 1;5=25 0 100 100 1;10$=50 0 100 100 1;20=50 0 100 100 0');
+  assert.equal(props.level, '0=1;5|=1;10|=1;20=3');
+  assert.equal(props.name, '0=a');
+  assert.ok(!('gone' in props));
+  const still = { rect: '0=0 0 100 100 1', rotation: '0' };
+  align(still, [{ name: 'rect' }, { name: 'rotation' }], 0);
+  assert.deepEqual(still, { rect: '0=0 0 100 100 1', rotation: '0' });
+});
+
+test('a call is understood while it is still being written', () => {
+  const whole = { label: 'a "b" [c', n: 12.5, ops: [{ do: 'cut', at: [1, 2, { x: ']' }] }, { do: 'title', text: 'he said \\"hi\\" {' }, 7], on: true, last: 'x' };
+  const text = JSON.stringify(whole);
+  let seen = 0;
+  for (let n = 0; n <= text.length; n++) {
+    const now = written(text.slice(0, n));
+    assert.ok((now.ops?.length ?? 0) >= seen);
+    seen = now.ops?.length ?? 0;
+    for (const [k, v] of Object.entries(now)) assert.deepEqual(v, k === 'ops' ? whole.ops.slice(0, seen) : whole[k]);
+  }
+  assert.deepEqual(written(text), whole);
+});
+
+test('where a helper is going to work', () => {
+  assert.deepEqual(stretch('tighten 0:10-0:40', 25), { from: 250, to: 1000 });
+  assert.deepEqual(stretch('0:10.5 – 1:20 on V2', 25), { from: 263, to: 2000 });
+  assert.deepEqual(stretch('fade 3s to 5s', 25), { from: 75, to: 125 });
+  assert.equal(stretch('two of 3-4 clips', 25), null);
+  assert.equal(stretch('make 2 titles', 25), null);
 });

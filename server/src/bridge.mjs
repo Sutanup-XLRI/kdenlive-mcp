@@ -160,10 +160,12 @@ export function dialogText(d) {
 }
 
 // With several Kdenlive windows open, stay with the one used so far while it is there and switched on.
-let current = null;
+// The chat beside a Kdenlive belongs to that window and never reaches for another.
+export const OWN = Number(process.env.KDENLIVE_PANEL) || 0;
+let current = OWN || null;
 export async function connect() {
   const found = [];
-  for (const inst of instances().sort((a, b) => (b.pid === current) - (a.pid === current))) {
+  for (const inst of instances().filter((i) => !OWN || i.pid === OWN).sort((a, b) => (b.pid === current) - (a.pid === current))) {
     const c = await Connection.open(inst);
     if (!c) continue;
     found.push(c);

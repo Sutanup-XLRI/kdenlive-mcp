@@ -688,6 +688,7 @@ private:
         QFont bold = font();
         bold.setBold(true);
         const QFontMetricsF fm(bold);
+        int plans = 0;
         for (const Ghost &g : std::as_const(ghosts)) {
             const QRectF r = m_scene.rect(g.where).adjusted(1, 1, -1, -1);
             const QRectF seen = r.intersected(lanes);
@@ -695,26 +696,40 @@ private:
                 continue;
             }
             p.save();
-            p.setPen(QPen(g.color, g.planned ? 1.4 : 2, g.planned ? Qt::DashLine : Qt::SolidLine));
-            p.setBrush(g.planned ? faint(g.color, 26) : faint(g.color.darker(260), 225));
+            p.setFont(bold);
+            if (g.planned) {
+                // Parts can lie over each other, so each has a line of its own for its name.
+                p.setPen(QPen(faint(g.color, 170), 1.2, Qt::DashLine));
+                p.setBrush(faint(g.color, 16));
+                p.drawRoundedRect(r, 4, 4);
+                const QString text = fm.elidedText(g.who + s(": ") + g.name, Qt::ElideRight, qMax(60.0, lanes.right() - seen.left() - 20));
+                const QRectF tag(seen.left() + 3, r.top() + 3 + plans++ * (fm.height() + 5), fm.horizontalAdvance(text) + 12, fm.height() + 3);
+                p.setPen(Qt::NoPen);
+                p.setBrush(faint(g.color.darker(230), 235));
+                p.drawRoundedRect(tag, 4, 4);
+                p.setPen(g.color.lighter(150));
+                p.drawText(tag, Qt::AlignCenter, text);
+                p.restore();
+                continue;
+            }
+            p.setPen(QPen(g.color, 2));
+            p.setBrush(faint(g.color.darker(260), 225));
             p.drawRoundedRect(r, 4, 4);
             QPainterPath shape;
             shape.addRoundedRect(r, 4, 4);
             p.setClipPath(shape, Qt::IntersectClip);
-            if (!g.planned) {
-                // Slanted light that keeps moving: this is being worked on.
-                p.setPen(Qt::NoPen);
-                p.setBrush(faint(g.color, 30));
-                const double run = std::fmod(m_clock.elapsed() / 28.0, 32);
-                for (double x = r.left() - r.height() - 32 + run; x < seen.right(); x += 32) {
-                    if (x + r.height() + 14 > seen.left()) {
-                        p.drawPolygon(QPolygonF({{x, r.bottom()}, {x + 14, r.bottom()}, {x + 14 + r.height(), r.top()}, {x + r.height(), r.top()}}));
-                    }
+            // Slanted light that keeps moving: this is being worked on.
+            p.setPen(Qt::NoPen);
+            p.setBrush(faint(g.color, 30));
+            const double run = std::fmod(m_clock.elapsed() / 28.0, 32);
+            for (double x = r.left() - r.height() - 32 + run; x < seen.right(); x += 32) {
+                if (x + r.height() + 14 > seen.left()) {
+                    p.drawPolygon(QPolygonF({{x, r.bottom()}, {x + 14, r.bottom()}, {x + 14 + r.height(), r.top()}, {x + r.height(), r.top()}}));
                 }
-                if (g.progress >= 0) {
-                    p.setBrush(faint(g.color, 105));
-                    p.drawRect(QRectF(r.topLeft(), QSizeF(r.width() * qBound(0.0, g.progress, 1.0), r.height())));
-                }
+            }
+            if (g.progress >= 0) {
+                p.setBrush(faint(g.color, 105));
+                p.drawRect(QRectF(r.topLeft(), QSizeF(r.width() * qBound(0.0, g.progress, 1.0), r.height())));
             }
             double left = seen.left() + 6;
             if (!g.picture.isNull() && seen.width() > 40) {
@@ -728,13 +743,12 @@ private:
                 p.drawPixmap(box, g.picture, QRectF(g.picture.rect()));
                 left = box.right() + 7;
             }
-            QString text = g.planned ? g.who + s(": ") + g.name : g.name;
-            if (g.progress >= 0) {
+            QString text = g.name;
+            if (g.progress > 0) {
                 text += s("  %1%").arg(qRound(qBound(0.0, g.progress, 1.0) * 100));
             }
             const QRectF line(left, r.top(), qMax(0.0, seen.right() - left - 5), qMin(r.height(), fm.height() + 6));
-            p.setFont(bold);
-            p.setPen(g.planned ? g.color.lighter(135) : QColor(Qt::white));
+            p.setPen(Qt::white);
             p.drawText(line, Qt::AlignLeft | Qt::AlignVCenter, fm.elidedText(text, Qt::ElideRight, line.width()));
             p.restore();
         }
@@ -819,12 +833,6 @@ public:
         p->mood(Pointer::Working);
         p->say(what);
         wake();
-    }
-
-    void go(const QString &who, const Where &where, const QString &what)
-    {
-        say(who, what);
-        send(pointer(who), where);
     }
 
     void rest(const QString &who, const QString &what = QString())
@@ -1208,7 +1216,7 @@ private:
                 m_stage->ghosts.removeIf([&o](const Stage::Ghost &g) { return g.key == o.value(s("key")).toString(); });
             }
         } else if (what == s("plan")) {
-            plan(from, o.value(s("parts")).toArray());
+            plan(from, o.value(s("who")).toString().simplified().left(28), o.value(s("what")).toString().simplified(), where);
         } else if (what == s("idle") && find(who)) {
             Pointer *p = pointer(who);
             p->mood(Pointer::Waiting);
@@ -1280,28 +1288,24 @@ private:
         }
     }
 
-    // Everybody goes to the part of the timeline they were given, and it is marked with their name.
-    void plan(QLocalSocket *from, const QJsonArray &parts)
+    // Somebody is given a part of the timeline: it is marked with their name, and they go there.
+    void plan(QLocalSocket *from, const QString &who, const QString &task, const Where &where)
     {
         Stage *st = stage();
-        if (!st) {
+        if (!st || !where.onTimeline()) {
             return;
         }
-        st->ghosts.removeIf([](const Stage::Ghost &g) { return g.planned; });
-        for (const QJsonValue &v : parts) {
-            const QJsonObject o = v.toObject();
-            Stage::Ghost g;
-            g.key = s("plan-%1").arg(st->ghosts.size());
-            g.who = o.value(s("who")).toString().simplified().left(28);
-            g.name = o.value(s("what")).toString().simplified();
-            g.color = colorOf(g.who);
-            g.where = Where::read(o.value(s("at")).toObject());
-            g.planned = true;
-            g.owner = from;
-            g.heard.start();
-            if (g.where.onTimeline()) {
-                st->ghosts << g;
-            }
-        }
+        st->ghosts.removeIf([&who](const Stage::Ghost &g) { return g.planned && key(g.who) == key(who); });
+        Stage::Ghost g;
+        g.key = s("plan-") + key(who);
+        g.who = who;
+        g.name = task;
+        g.color = colorOf(who);
+        g.where = where;
+        g.planned = true;
+        g.owner = from;
+        g.heard.start();
+        st->ghosts << g;
+        send(pointer(who), where, 430);
     }
 };

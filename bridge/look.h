@@ -11,6 +11,8 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
+#include <QScrollBar>
+#include <QStyleOptionSlider>
 #include <QTimer>
 #include <QVariantAnimation>
 #include <QWidget>
@@ -356,18 +358,66 @@ private:
     QColor m_mark;
 };
 
+// A scroll bar that keeps out of the way.
+class Slim : public QScrollBar
+{
+public:
+    explicit Slim(QWidget *parent)
+        : QScrollBar(Qt::Vertical, parent)
+    {
+        setAttribute(Qt::WA_Hover);
+    }
+    QSize sizeHint() const override { return {10, 40}; }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        QStyleOptionSlider o;
+        initStyleOption(&o);
+        const QRectF at = style()->subControlRect(QStyle::CC_ScrollBar, &o, QStyle::SC_ScrollBarSlider, this);
+        const double w = underMouse() || isSliderDown() ? 6 : 4;
+        p.setPen(Qt::NoPen);
+        p.setBrush(isSliderDown() ? Look::now().faint : Look::now().edge);
+        p.drawRoundedRect(QRectF(width() - w - 2, at.top() + 2, w, qMax(8.0, at.height() - 4)), w / 2, w / 2);
+    }
+};
+
+// A button that keeps its words as they are: Kdenlive adds a keyboard hint ("&") to the text of
+// every button it finds.
+class Words : public QAbstractButton
+{
+public:
+    Words(const QString &text, QWidget *parent)
+        : QAbstractButton(parent)
+    {
+        setText(text);
+    }
+    QString text() const { return m_words; }
+    void setText(const QString &text)
+    {
+        m_words = text;
+        setAccessibleName(text);
+        updateGeometry();
+        update();
+    }
+
+private:
+    QString m_words;
+};
+
 // Words that are a button: quiet, outlined, or the one to press.
-class Pill : public QAbstractButton
+class Pill : public Words
 {
 public:
     enum Kind { Quiet, Outline, Solid };
 
     Pill(const QString &text, Kind kind, QWidget *parent, bool opens = false)
-        : QAbstractButton(parent)
+        : Words(text, parent)
         , m_kind(kind)
         , m_opens(opens)
     {
-        setText(text);
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::TabFocus);
         setAttribute(Qt::WA_Hover);

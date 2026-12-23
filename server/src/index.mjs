@@ -6,26 +6,20 @@ import path from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { KdenliveError, connect, dialogText } from './bridge.mjs';
+import { KdenliveError, OWN, connect, dialogText } from './bridge.mjs';
 import { findEffects } from './catalog.mjs';
 import * as crew from './crew.mjs';
 import { edit } from './edit.mjs';
 import { graphic } from './graphic.mjs';
-import { open, sweepScratch } from './launch.mjs';
+import { open, prepare, sweepScratch } from './launch.mjs';
 import { background, frames, render, renderStatus } from './look.mjs';
-import { backupOnce, describeBin, describeTimeline, projectInfo, projectName, readProject, readTimeline, resolveHere, selected } from './project.mjs';
+import * as panel from './panel.mjs';
+import { backupOnce, describeBin, describeProject, projectInfo, projectName, resolveHere } from './project.mjs';
+import { INSTRUCTIONS } from './prompts.mjs';
+import { letGo, roomFor } from './room.mjs';
 import { fmt, toFrames } from './time.mjs';
 
-const VERSION = '1.0.0';
-
-const INSTRUCTIONS = `You are editing inside the Kdenlive window the user has open, live, next to them. Changes appear at once; every edit call is one step in their undo history.
-- Start with timeline. Clip ids change after cuts and undo, so read again before relying on old ones; the user may have edited in between.
-- Do what was asked, exactly. Ask before extras. Never touch a locked track.
-- Put related changes in one edit call: they happen together or not at all.
-- Motion: use Kdenlive's own keyframes (edit: animate, transform, effect) and titles first. They cost little and the user can adjust them. Use graphic only for what Kdenlive cannot draw: animated text by letter or word, charts, maps, shapes, logos.
-- Check picture changes with look (a few well-chosen times in one call), not by assuming.
-- Render short sections only. The user renders the finished film.
-- Several edit calls may run in parallel; give each a short agent name (e.g. "Transitions") so the user sees who changed what.`;
+const VERSION = '1.1.0';
 
 const time = { type: ['number', 'string'] };
 const OPS = `Ops, in order. Times: seconds (12.5), "m:ss.cc", "h:mm:ss" or frames ("120f"). "playhead" = where the user is now. clip = id (8), "V1@12.5" (track@time), "last" (just placed) or "selected" (what the user has selected). [x] = optional.
@@ -90,7 +84,7 @@ const TOOLS = [
     name: 'kdenlive',
     title: 'Kdenlive project and window',
     description: `status – connection, project, undo history
-open {[path]} – start Kdenlive with Claude inside, and open a project
+open {[path], brief: 1-3 sentences on what the user is making and wants} – start Kdenlive with the Claude panel beside it, and open a project
 save {[path]}   goto {at}
 undo {[steps=1], [any]} – takes back Claude's latest edits; any:true also takes back the user's own
 redo {[steps]}
@@ -102,7 +96,7 @@ dialog {[button], [set:{field:value}]} – read or answer a dialog Kdenlive is s
       type: 'object',
       properties: {
         do: { type: 'string', enum: ['status', 'open', 'save', 'goto', 'undo', 'redo', 'find', 'import', 'render', 'render_status', 'dialog'] },
-        path: { type: 'string' }, files: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, at: time, from: time, to: time,
+        path: { type: 'string' }, brief: { type: 'string' }, files: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, at: time, from: time, to: time,
         height: { type: 'integer' }, steps: { type: 'integer' }, any: { type: 'boolean' }, button: { type: 'string' }, set: { type: 'object' },
       },
       required: ['do'],
@@ -156,30 +150,14 @@ const andCopy = (text) => {
   return t;
 };
 
-const seconds = (args, fps, name, fallback) => (args[name] === undefined ? fallback : toFrames(args[name], fps));
-
-async function readTimelineTool(a, me) {
+async function timelineTool(a, me) {
   return withKdenlive(async (c) => {
     await crew.calm();
     seen = place(c);
-    const wantBin = a.bin !== false;
-    const p = wantBin ? await readProject(c) : await projectInfo(c);
-    const tl = await readTimeline(c);
-    const end = Math.max(0, ...tl.items.map((i) => i.end));
-    const out = [`${projectName(c)}${c.info.modified ? ' (unsaved changes)' : ''}: ${p.W}x${p.H}, ${+p.fps.toFixed(3)} fps, length ${fmt(end, p.fps)}`];
-    const here = await c.request('here');
-    const picked = selected(tl, here);
-    me.point(picked.length ? { clips: picked.map((i) => i.id) } : { from: here.playhead ?? 0, to: here.playhead ?? 0 }, 'reading the timeline');
-    out.push(`The user's playhead is at ${fmt(here.playhead ?? 0, p.fps)}, selected: ${picked.slice(0, 20).map((i) => `#${i.id} ${i.name}`).join(', ') || 'nothing'}${picked.length > 20 ? ` …${picked.length - 20} more` : ''}, in/out zone ${fmt(here.zone[0], p.fps)}–${fmt(here.zone[1], p.fps)}`);
-    out.push(describeTimeline(tl, p.fps, { from: seconds(a, p.fps, 'from', 0), to: seconds(a, p.fps, 'to', Infinity) }));
-    const guides = await c.request('model', { object: 'guides', numbered: { text: 257, frame: 259 }, depth: 0 }).catch(() => []);
-    const marks = (guides || []).filter((g) => Number.isFinite(g.frame));
-    if (marks.length) out.push('Markers: ' + marks.slice(0, 60).map((g) => `${fmt(g.frame, p.fps)} "${g.text}"`).join(', ') + (marks.length > 60 ? ` …${marks.length - 60} more` : ''));
-    if (wantBin) {
-      const bin = p.bin.filter((b) => b.kind !== 'sequence');
-      out.push(`Bin:${bin.length ? '\n' + describeBin(bin.slice(0, 120), p.fps) : ' empty'}${bin.length > 120 ? `\n  …${bin.length - 120} more` : ''}`);
-    }
-    return out.join('\n');
+    const { fps } = await projectInfo(c);
+    const r = await describeProject(c, { from: a.from === undefined ? 0 : toFrames(a.from, fps), to: a.to === undefined ? Infinity : toFrames(a.to, fps), bin: a.bin !== false });
+    me.point(r.picked.length ? { clips: r.picked } : { from: r.playhead, to: r.playhead }, 'reading the timeline');
+    return `${r.here}\n${r.project}`;
   });
 }
 
@@ -206,51 +184,25 @@ async function lookTool(a, me) {
   });
 }
 
-// Places on the timeline that belong to graphics still being drawn.
-const reserved = new Map();
-
-// Finds out where a graphic goes before it is drawn, not after.
-async function roomFor(c, a) {
-  const { fps } = await projectInfo(c);
-  const tl = await readTimeline(c);
-  const length = toFrames(a.duration, fps);
-  const start = (t) => (a.at === 'end' ? Math.max(0, ...(t?.items ?? tl.items).map((i) => i.end)) : toFrames(a.at ?? 0, fps));
-  const taken = (t, from) => t.items.find((i) => i.start < from + length && i.end > from) || [...reserved.values()].find((r) => r.track === t.id && r.from < from + length && r.to > from);
-  const spot = (t, from) => ({ track: t.id, from, to: from + length });
-  if (a.track !== undefined) {
-    const t = tl.tracks.find((x) => x.tag?.toLowerCase() === String(a.track).toLowerCase()) || tl.tracks.find((x) => x.name && x.name.toLowerCase() === String(a.track).toLowerCase());
-    if (!t || t.audio) refuse(`There is no video track "${a.track}". Tracks: ${tl.tracks.map((x) => x.tag).join(', ')}.`);
-    const from = start(t);
-    const there = taken(t, from);
-    if (there || t.locked) refuse(t.locked ? `${t.tag} is locked.` : `${t.tag} is not free from ${fmt(from, fps)} to ${fmt(from + length, fps)}: ${there.name} is there. Leave track out to use the next free one, or choose another time.`);
-    return spot(t, from);
-  }
-  // The lowest free track above the footage.
-  const video = tl.tracks.filter((t) => !t.audio).reverse();
-  const from = start();
-  const t = (video.length > 1 ? video.slice(1) : video).find((x) => !x.locked && !taken(x, from));
-  return t ? spot(t, from) : refuse(`No upper video track is free from ${fmt(from, fps)} to ${fmt(from + length, fps)}. Add one first: edit {do:"add_track", kind:"video"}.`);
-}
-
 // Drawing can take longer than a chat waits for one answer, so it goes on by itself if it must.
 async function graphicTool(a, me) {
   const name = a.name || 'graphic';
-  const key = crypto.randomUUID();
+  const key = me.call || crypto.randomUUID();
   const job = background(`the graphic "${name}"`, async () => {
     try {
       const drawn = await withKdenlive(async (c) => {
         a = await resolveHere(c, a);
-        const at = await roomFor(c, a);
-        reserved.set(key, { ...at, name });
+        const at = await roomFor(c, a, key);
         me.point(at, `drawing ${name}`);
         me.ghost(key, { name, at, progress: 0 });
         await safely(c);
-        return graphic(c, a, (progress, image) => {
+        const film = await graphic(c, a, (progress, image) => {
           me.ghost(key, { progress, image });
           me.say(`drawing ${name}`, progress);
         });
+        return { ...film, at };
       }, { changes: true });
-      const at = reserved.get(key);
+      const { at } = drawn;
       try {
         const lines = await withKdenlive((c) => edit(c, { label: name, agent: a.agent, ops: [{ do: 'place', file: drawn.file, track: `id:${at.track}`, at: `${at.from}f`, length: `${drawn.frames}f` }] }, me), { changes: true });
         me.did = name;
@@ -260,7 +212,7 @@ async function graphicTool(a, me) {
         throw e;
       }
     } finally {
-      reserved.delete(key);
+      letGo(key);
       me.unghost(key);
     }
   });
@@ -269,9 +221,14 @@ async function graphicTool(a, me) {
 
 async function kdenliveTool(a, me) {
   if (a.do === 'open') {
-    const { info, notes } = await open(a.path);
+    const { info, notes } = await open(a.path, a.brief);
     seen = null;
-    return [`Kdenlive ${info.kdenlive} is open with Claude ${info.enabled ? 'on' : 'off'}: ${info.window}`, ...notes, info.dialog ? dialogText(info.dialog) : ''].filter(Boolean).join('\n');
+    return [
+      `Kdenlive ${info.kdenlive} is open with Claude ${info.enabled ? 'on' : 'off'}: ${info.window}`,
+      ...notes,
+      info.dialog ? dialogText(info.dialog) : '',
+      OWN ? '' : 'This chat goes on in the Claude panel at the right side of Kdenlive: Claude knows it there, sees the timeline with every message, and has helpers. Tell the user that in one sentence. Then do what else they asked for, if anything.',
+    ].filter(Boolean).join('\n');
   }
   if (a.do === 'render_status') return renderStatus();
   if (a.do === 'status') {
@@ -367,7 +324,7 @@ async function advancedTool(a) {
   }, { changes: ['call', 'action'].includes(a.do) });
 }
 
-const HANDLERS = { timeline: readTimelineTool, edit: editTool, look: lookTool, graphic: graphicTool, kdenlive: kdenliveTool, advanced: advancedTool };
+const HANDLERS = { timeline: timelineTool, edit: editTool, look: lookTool, graphic: graphicTool, kdenlive: kdenliveTool, advanced: advancedTool };
 
 const server = new Server({ name: 'kdenlive', version: VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
@@ -384,7 +341,11 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     me?.idle(false);
     if (process.env.KDENLIVE_MCP_DEBUG) console.error(e);
     return { isError: true, content: [{ type: 'text', text: e.message || String(e) }] };
+  } finally {
+    panel.landed(me?.call);
   }
 });
 sweepScratch();
+prepare().catch(() => {});
+panel.serve((c) => (seen = place(c)));
 await server.connect(new StdioServerTransport());

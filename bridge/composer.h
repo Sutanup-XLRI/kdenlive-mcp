@@ -171,6 +171,7 @@ public:
         setTabChangesFocus(true);
         setFrameShape(QFrame::NoFrame);
         setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        setVerticalScrollBar(new Slim(this));
         setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         viewport()->setAutoFillBackground(false);
         document()->setDocumentMargin(2);
@@ -448,8 +449,9 @@ private:
 
     void place()
     {
+        const QPoint at = mapTo(m_picker->parentWidget(), QPoint(0, 0));
         m_picker->setFixedWidth(width());
-        m_picker->move(x(), y() - m_picker->height() - 6);
+        m_picker->move(at.x(), at.y() - m_picker->height() - 6);
     }
 
     void suggest()
@@ -473,15 +475,14 @@ private:
 // ---------------------------------------------------------------- the sheet
 
 // A row in the sheet: an icon, a name, a word about it, and a mark or a switch at the end.
-class SheetRow : public QAbstractButton
+class SheetRow : public Words
 {
 public:
     SheetRow(Icon icon, const QString &name, const QString &about, QWidget *parent)
-        : QAbstractButton(parent)
+        : Words(name, parent)
         , m_icon(icon)
         , m_about(about)
     {
-        setText(name);
         setAccessibleDescription(about);
         setCursor(Qt::PointingHandCursor);
         setAttribute(Qt::WA_Hover);
@@ -563,6 +564,7 @@ public:
         m_scroll->setWidgetResizable(true);
         m_scroll->setFrameShape(QFrame::NoFrame);
         m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        m_scroll->setVerticalScrollBar(new Slim(m_scroll));
         m_scroll->viewport()->setAutoFillBackground(false);
         v->addWidget(m_scroll);
     }
@@ -650,8 +652,13 @@ public:
             if (!inside && !button) {
                 shut();
             }
-        } else if (e->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(e)->key() == Qt::Key_Escape) {
-            shut();
+        } else if ((e->type() == QEvent::ShortcutOverride || e->type() == QEvent::KeyPress) && static_cast<QKeyEvent *>(e)->key() == Qt::Key_Escape) {
+            // Kdenlive has a use of its own for this key.
+            e->accept();
+            if (e->type() == QEvent::KeyPress) {
+                shut();
+            }
+            return true;
         }
         return QWidget::eventFilter(o, e);
     }

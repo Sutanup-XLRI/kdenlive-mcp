@@ -41,6 +41,37 @@ export function parseKeys(s, at = 0) {
 const num = (x) => String(+x.toFixed(4));
 export const writeKeys = (keys) => keys.map((k) => `${k.f}${k.ease}=${k.v.map(num).join(' ')}`).join(';');
 
+export function valueAt(keys, f) {
+  if (f <= keys[0].f) return keys[0].v;
+  for (let i = 1; i < keys.length; i++) {
+    if (f <= keys[i].f) {
+      const a = keys[i - 1];
+      const b = keys[i];
+      if (f === b.f) return b.v;
+      if (a.ease === '|') return a.v;
+      const t = (f - a.f) / (b.f - a.f);
+      return a.v.map((x, n) => x + (b.v[n] - x) * t);
+    }
+  }
+  return keys[keys.length - 1].v;
+}
+
+/**
+ * Kdenlive wants the keyframes of all settings of an effect at the same times, and warns the user
+ * about each one it has to add. A setting that lacks one gets the value it has there anyway.
+ * @param animated [{name, fallback}]  the settings that can change over time
+ */
+export function align(props, animated, at) {
+  const plain = (v) => v !== undefined && parseKeys(v, at).length > 0 && String(v).split(';').every((k) => /^\s*(-?\d+[^\d=\s]?=)?\s*-?[\d.]+(e-?\d+)?(\s+-?[\d.]+(e-?\d+)?)*\s*$/.test(k));
+  const all = animated.map(({ name, fallback }) => [name, props[name] ?? fallback]).filter(([, v]) => plain(v)).map(([name, v]) => [name, parseKeys(v, at)]);
+  const times = [...new Set(all.flatMap(([, keys]) => keys.map((k) => k.f)))].sort((a, b) => a - b);
+  if (times.length < 2) return;
+  for (const [name, keys] of all) {
+    if (keys.length === times.length) continue;
+    props[name] = writeKeys(times.map((f) => keys.find((k) => k.f === f) || { f, ease: keys.filter((k) => k.f < f).pop()?.ease ?? '', v: valueAt(keys, f) }));
+  }
+}
+
 // What an effect parameter may look like when it changes over time: [[t, value, ease?], ...]
 export const isKeyed = (v) => Array.isArray(v) && v.length > 0 && v.every(Array.isArray);
 

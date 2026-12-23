@@ -168,6 +168,7 @@ public:
         m_scroll->setWidgetResizable(true);
         m_scroll->setFrameShape(QFrame::NoFrame);
         m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        m_scroll->setVerticalScrollBar(new Slim(m_scroll));
         QObject::connect(m_scroll->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int max) {
             if (m_follow) {
                 m_scroll->verticalScrollBar()->setValue(max);
@@ -281,9 +282,12 @@ private:
     QTimer m_poll;
 
     // which chat this is
-    QString m_from;    // the chat to carry on from, until this panel has its own
+    QString m_from;    // the chat that opened this window
+    QString m_chatFile;
+    QDateTime m_chatSeen;
+    bool m_told{false}; // this panel's Claude knows what was said there
     QString m_session; // this panel's own chat
-    QString m_brief;   // what was said before, where a chat is too long to carry on whole
+    QString m_brief;   // what was said before, where that chat is not kept on this computer
     QString m_folder;
     QString m_name;
     qint64 m_adopted{0};
@@ -312,7 +316,7 @@ private:
     bool m_busy{false};
     bool m_stopping{false};
     bool m_answered{false}; // this Claude has produced something
-    QList<Waiting> m_unanswered; // sent, and no answer started yet: sent again if carrying on fails
+    QList<Waiting> m_unanswered; // sent, and no answer started yet: sent again if that fails
     QSet<QString> m_streamed;   // answers that were shown while they were written
     QHash<int, QString> m_writing; // tool calls being written now, by their place in the answer
     QHash<QString, QString> m_partial;
@@ -320,6 +324,8 @@ private:
     QPointer<Line> m_working;
     QPointer<Prose> m_reply;
     QPointer<Steps> m_steps;
+    QPointer<Card> m_signIn;
+    QList<QPointer<Steps>> m_groups; // all of them, as the end of a step can come late
     QPointer<Helpers> m_helpers;
     QHash<QString, QString> m_owners;  // by the id of a call: who made it
     QHash<QString, QString> m_parents; // by the id of a helper's call: the call that started the helper
@@ -349,6 +355,7 @@ private:
         m_writing.clear();
         m_reply = nullptr;
         m_steps = nullptr;
+        m_groups.clear();
         m_helpers = nullptr;
         m_working = nullptr;
         m_follow = true;
@@ -462,6 +469,7 @@ private:
         if (!m_steps) {
             ungreet();
             m_steps = add(new Steps(page()));
+            m_groups << m_steps;
             m_reply = nullptr;
         }
         return m_steps;
@@ -512,9 +520,17 @@ private:
     // Take over from the chat that opened Kdenlive, unless the user is already talking here.
     void adopt()
     {
+        if (m_talked) {
+            return;
+        }
         const QFileInfo f(homeFolder() + s("/panel.json"));
         const qint64 at = f.exists() ? f.lastModified().toMSecsSinceEpoch() : 0;
-        if (at == m_adopted || m_talked) {
+        if (at == m_adopted) {
+            // The other chat may still be going on: show it as it is now.
+            if (!m_from.isEmpty() && QFileInfo(m_chatFile).lastModified() != m_chatSeen) {
+                clear();
+                recall(m_from, s("From your chat in Claude Desktop"));
+            }
             return;
         }
         m_adopted = at;
@@ -533,6 +549,8 @@ private:
             entitle(QString());
             if (!m_from.isEmpty()) {
                 recall(m_from, s("From your chat in Claude Desktop"));
+            } else if (!m_brief.isEmpty()) {
+                add(new Rule(s("Claude knows what you talked about in Claude Desktop"), page()));
             }
         }
         if (j.contains(s("server"))) {
@@ -543,7 +561,9 @@ private:
     // Show the end of a chat again, so that it can be carried on.
     void recall(const QString &session, const QString &heading)
     {
-        const QList<Said> said = readBack(transcript(session), 14);
+        m_chatFile = transcript(session);
+        m_chatSeen = QFileInfo(m_chatFile).lastModified();
+        const QList<Said> said = readBack(m_chatFile, 14);
         if (said.isEmpty()) {
             return;
         }
@@ -575,6 +595,38 @@ private:
         m_reply = nullptr;
     }
 
+    // What was said before, for a Claude that was not there. Beginning anew with this answers much
+    // sooner, and uses far less of the user's plan, than taking the whole earlier chat along.
+    QString before() const
+    {
+        if (m_from.isEmpty()) {
+            return m_brief;
+        }
+        const QList<Said> said = readBack(m_chatFile, 60);
+        QStringList lines;
+        int room = 9000;
+        for (auto x = said.crbegin(); x != said.crend(); ++x) {
+            QString line = (x->user ? s("User: ") : s("Claude: ")) + elide(x->text, x->user ? 1500 : 700);
+            QStringList did;
+            for (const auto &t : x->steps) {
+                did << nameStep(t.first, t.second).text;
+            }
+            if (!did.isEmpty()) {
+                line += s(" [") + elide(did.join(s("; ")), 300) + QLatin1Char(']');
+            }
+            room -= int(line.size());
+            if (room < 0 && !lines.isEmpty()) {
+                break;
+            }
+            lines.prepend(line);
+        }
+        if (lines.isEmpty()) {
+            return m_brief;
+        }
+        return lines.join(QLatin1Char('\n')) + s("\n(All of that chat is in ") + QDir::toNativeSeparators(m_chatFile)
+            + s(", one JSON object per line. Look something up there only if it is missing here.)");
+    }
+
     void entitle(const QString &name)
     {
         m_name = name;
@@ -589,6 +641,7 @@ private:
         m_from.clear();
         m_session.clear();
         m_brief.clear();
+        m_told = false;
         m_outbox.clear();
         m_unanswered.clear();
         m_gathering = false;
@@ -967,9 +1020,6 @@ private:
         }
         m_outbox << Waiting{text, things};
         setBusy(true);
-        if (m_crew) {
-            m_crew->go(QString(), Where::read({{s("part"), s("chat")}}), s("thinking…"));
-        }
         deliver();
     }
 
@@ -1007,10 +1057,11 @@ private:
             if (!files.isEmpty()) {
                 aside += s("Files the user attached to this message:\n") + files.join(QLatin1Char('\n')) + s("\n\n");
             }
-            if (!m_brief.isEmpty()) {
-                aside += s("What was said before, in the user's chat in Claude Desktop that opened this window:\n") + m_brief + s("\n\n");
-                m_brief.clear();
+            const QString earlier = m_session.isEmpty() && !m_told ? before() : QString();
+            if (!earlier.isEmpty()) {
+                aside += s("What was said before, in the user's chat in Claude Desktop that opened this window. It is the same chat to them:\n") + earlier + s("\n\n");
             }
+            m_told = true;
             aside += now;
             if (!aside.trimmed().isEmpty()) {
                 content << QJsonObject{{s("type"), s("text")}, {s("text"), s("<kdenlive-now>\n") + aside.trimmed() + s("\n</kdenlive-now>")}};
@@ -1060,9 +1111,6 @@ private:
         }
         if (!m_session.isEmpty()) {
             args << s("--resume") << m_session;
-        } else if (!m_from.isEmpty() && m_brief.isEmpty()) {
-            // A copy: two programs writing one chat would lose messages.
-            args << s("--resume") << m_from << s("--fork-session");
         }
         m_ready = false;
         m_answered = false;
@@ -1130,11 +1178,9 @@ private:
     {
         m_ready = false;
         const bool waiting = m_busy;
-        const bool carrying = !m_answered && m_session.isEmpty() && !m_from.isEmpty() && m_brief.isEmpty();
         closeAll(false);
         setBusy(false);
-        if (carrying) {
-            anew();
+        if (lost(errors)) {
             return;
         }
         if (!waiting) {
@@ -1147,20 +1193,23 @@ private:
         }
     }
 
-    // The earlier chat cannot be carried on (deleted, or kept somewhere else): say so and go on without it.
-    void anew()
+    // An earlier chat of this panel that is not kept any more: say so and go on without it.
+    bool lost(const QString &error)
     {
-        m_claude.stop();
-        m_from.clear();
-        const QList<Waiting> again = m_unanswered + m_outbox;
-        m_unanswered.clear();
-        m_outbox = again;
-        if (!again.isEmpty()) {
-            note(s("Your earlier Claude chat could not be opened here, so this is a new one. Claude can still see the project."));
+        if (m_answered || m_session.isEmpty() || !error.contains(s("No conversation found"))) {
+            return false;
         }
-        if (begin(again.isEmpty()) && !again.isEmpty()) {
+        m_claude.stop();
+        m_session.clear();
+        m_outbox = m_unanswered + m_outbox;
+        m_unanswered.clear();
+        if (!m_outbox.isEmpty()) {
+            note(s("This chat is not kept on this computer any more, so Claude does not remember it. It can still see the project."));
+        }
+        if (begin(m_outbox.isEmpty()) && !m_outbox.isEmpty()) {
             setBusy(true);
         }
+        return true;
     }
 
     void explain(const QString &error)
@@ -1186,6 +1235,7 @@ private:
             awaitSignIn(100);
         });
         c->setObjectName(s("claude_sign_in"));
+        m_signIn = c;
     }
 
     void awaitSignIn(int tries)
@@ -1199,10 +1249,9 @@ private:
             p->deleteLater();
             if (in) {
                 m_signedOut = false;
-                const auto cards = page()->findChildren<Card *>(s("claude_sign_in"));
-                for (Card *c : cards) {
-                    c->hide();
-                    c->deleteLater();
+                if (m_signIn) {
+                    m_signIn->hide();
+                    m_signIn->deleteLater();
                 }
                 m_outbox = m_unanswered + m_outbox;
                 m_unanswered.clear();
@@ -1276,7 +1325,10 @@ private:
             m_plugins.clear();
             const auto plugins = o.value(s("plugins")).toArray();
             for (const QJsonValue &v : plugins) {
-                m_plugins << v.toObject().value(s("name")).toString();
+                const QString name = v.toObject().value(s("name")).toString();
+                if (!name.startsWith(s("cc-plugin-"))) { // parts of Claude Code itself
+                    m_plugins << name;
+                }
             }
             const auto servers = o.value(s("mcp_servers")).toArray();
             for (const QJsonValue &v : servers) {
@@ -1429,12 +1481,14 @@ private:
             who = who.section(QLatin1Char(' '), 0, -1).remove(QRegularExpression(s(" \\d+$"))) + s(" %1").arg(n);
         }
         m_helperNames.insert(id, who);
-        m_helpers->add(id, who, named ? about.section(QLatin1Char(':'), 1).trimmed() : about, m_crew ? m_crew->colorOf(who) : Look::now().accent);
+        const QString job = named ? about.section(QLatin1Char(':'), 1).trimmed() : about;
+        m_helpers->add(id, who, job, m_crew ? m_crew->colorOf(who) : Look::now().accent);
         m_steps = nullptr;
         m_reply = nullptr;
         status(s("Helpers are at work…"));
         if (m_crew) {
             m_crew->say(who, s("getting ready…"));
+            m_crew->draft({{s("do"), s("helper")}, {s("who"), who}, {s("what"), job}});
         }
     }
     QHash<QString, QString> m_helperNames;
@@ -1444,11 +1498,9 @@ private:
     {
         m_tools.insert(id, tool);
         if (tool == s("Agent") || tool == s("Task")) {
-            if (parent.isEmpty()) {
-                // A first word may still be growing while it is written; the whole call has them all.
-                if (in.contains(s("prompt")) || !m_partial.contains(id)) {
-                    helper(id, in);
-                }
+            // One with a name can show itself while its task is still being written.
+            if (parent.isEmpty() && (in.contains(s("prompt")) || in.value(s("description")).toString().contains(QLatin1Char(':')))) {
+                helper(id, in);
             }
             return;
         }
@@ -1548,9 +1600,8 @@ private:
             }
             return;
         }
-        const auto groups = page()->findChildren<Steps *>();
-        for (Steps *g : groups) {
-            if (g->has(id)) {
+        for (const QPointer<Steps> &g : std::as_const(m_groups)) {
+            if (g && g->has(id)) {
                 g->done(id, ok, text);
                 for (const QPixmap &p : std::as_const(pictures)) {
                     g->show(p);
@@ -1571,9 +1622,10 @@ private:
 
     void closeAll(bool ok)
     {
-        const auto groups = page()->findChildren<Steps *>();
-        for (Steps *g : groups) {
-            g->close(ok);
+        for (const QPointer<Steps> &g : std::as_const(m_groups)) {
+            if (g) {
+                g->close(ok);
+            }
         }
         if (m_helpers) {
             m_helpers->close(ok);
@@ -1595,8 +1647,7 @@ private:
             text += (text.isEmpty() ? QString() : s(" ")) + e.toString();
         }
         const bool byUser = m_stopping;
-        if (bad && !byUser && !m_answered && m_session.isEmpty() && !m_from.isEmpty() && text.contains(s("No conversation found"))) {
-            anew();
+        if (bad && !byUser && lost(text)) {
             return;
         }
         const QString session = o.value(s("session_id")).toString();

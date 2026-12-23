@@ -25,3 +25,11 @@ export function fmt(frames, fps) {
   const c = cs % 100 ? '.' + String(cs % 100).padStart(2, '0').replace(/0$/, '') : '';
   return (neg ? '-' : '') + (h ? `${h}:${String(m).padStart(2, '0')}` : m) + `:${s}${c}`;
 }
+
+// "tighten the opening 0:10-0:40" says where a helper is going to work.
+export function stretch(what, fps) {
+  const m = what.match(/(\d+(?::\d+)+(?:\.\d+)?|\d+(?:\.\d+)?(?=\s*s?\s*(?:-|–|to)\s*\d+(?:\.\d+)?\s*s\b))\s*s?\s*(?:-|–|to)\s*(\d+(?::\d+)*(?:\.\d+)?)/);
+  if (!m) return null;
+  const [from, to] = [toFrames(m[1], fps), toFrames(m[2], fps)];
+  return to > from ? { from, to } : null;
+}

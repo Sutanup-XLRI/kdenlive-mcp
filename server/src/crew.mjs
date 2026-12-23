@@ -45,14 +45,17 @@ export function join(inst) {
 }
 
 export const watched = () => alive;
-export const onDraft = (f) => (hear = f);
+/** What the panel of the chat beside Kdenlive says: a question, or what Claude is writing. */
+export const onNews = (f) => (hear = f);
 const tell = (o) => alive && sock.write(JSON.stringify(o) + '\n');
+export const answer = (id, o) => tell({ do: 'answer', id, ...o });
 
 /** What one agent shows of itself during one call. */
 export function as(who, call) {
   const me = { who: who || '', ...(call ? { call } : {}) };
   return {
     who,
+    call,
     // Fly to a place: {clips} or {track, from, to} in frames, or {part: "monitor"|"bin"}.
     point: (at, say, more) => tell({ do: 'point', ...me, at, say, ...more }),
     // Something was done there just now.
@@ -60,7 +63,9 @@ export function as(who, call) {
     say: (say, progress) => tell({ do: 'say', ...me, say, progress }),
     // A clip that is still being made.
     ghost: (key, news) => tell({ do: 'ghost', ...me, key, ...news }),
-    unghost: (key) => tell({ do: 'unghost', key }),
+    unghost(...keys) {
+      for (const key of keys) tell({ do: 'unghost', key });
+    },
     // This call is over. `did` is what the name tag then says.
     did: '',
     idle(ok) {
@@ -68,7 +73,8 @@ export function as(who, call) {
     },
   };
 }
-export const plan = (parts) => tell({ do: 'plan', parts });
+// A stretch of the timeline that somebody is going to work on.
+export const planned = (who, what, at) => tell({ do: 'plan', who, what, at });
 
 // Kdenlive is held still during an edit, so parallel edits take turns here and not in Kdenlive.
 let line = Promise.resolve();
