@@ -53,12 +53,13 @@ export function join(inst) {
 export const watched = () => alive;
 /** Is the chat in that Kdenlive? One that was started before the extension was updated has none. */
 export async function present(inst) {
-  for (let i = 0; i < 12 && !alive; i++) {
+  for (let i = 0; i < 12; i++) {
     if (i) await new Promise((r) => setTimeout(r, 250)); // it may still be opening
-    tried.at = 0;
     await join(inst);
+    if (alive) return true;
+    tried.at = 0;
   }
-  return alive;
+  return false;
 }
 /** What the panel of the chat beside Kdenlive says: a question, or what Claude is writing. */
 export const onNews = (f) => (hear = f);
