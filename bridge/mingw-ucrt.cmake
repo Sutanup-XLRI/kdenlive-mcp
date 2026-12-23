@@ -1,0 +1,18 @@
+# Cross-compile from Linux with Debian/Ubuntu's g++-mingw-w64-x86-64-posix.
+# That compiler defaults to the old msvcrt runtime; Kdenlive uses UCRT, so swap it in the specs.
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+set(CMAKE_CXX_COMPILER x86_64-w64-mingw32-g++-posix)
+set(CMAKE_RC_COMPILER x86_64-w64-mingw32-windres)
+set(CMAKE_FIND_ROOT_PATH /usr/x86_64-w64-mingw32)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
+set(UCRT_SPECS "${CMAKE_BINARY_DIR}/ucrt.specs")
+if(NOT EXISTS "${UCRT_SPECS}")
+    execute_process(COMMAND ${CMAKE_CXX_COMPILER} -dumpspecs OUTPUT_VARIABLE specs)
+    string(REPLACE "-lmsvcrt" "-lucrt" specs "${specs}")
+    file(WRITE "${UCRT_SPECS}" "${specs}")
+endif()
+set(CMAKE_CXX_FLAGS_INIT "-specs=${UCRT_SPECS}")
