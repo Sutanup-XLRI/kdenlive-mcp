@@ -32,7 +32,7 @@ const real = (v, p) => {
   return Number.isFinite(n) && Number.isFinite(f) && f ? +(n / f).toFixed(4) : v;
 };
 
-const KEYED = /^(animated|animatedrect|geometry|keyframe|simplekeyframe|animatedfakerect|animatedpoint|animatedfakepoint)$/;
+const KEYED = /^(animated|animatedrect|geometry|keyframe|simplekeyframe|animatedfakerect|animatedpoint|animatedfakepoint|colorwheel)$/;
 export const isAnimated = (exe, id, name) => KEYED.test(load(exe).find((e) => e.id === id)?.params.find((p) => p.name === name)?.type || '');
 
 export const animated = (exe, id) =>

@@ -9,10 +9,13 @@ import { animated, isAnimated } from './catalog.mjs';
 import { align, effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
 import { EASE } from './animate.mjs';
 import { claim } from './history.mjs';
+import { tool } from './launch.mjs';
+import { voices } from './listen.mjs';
 import { freeName, mediaFolder } from './look.mjs';
+import { balance, inWords, lookOf, lookOfClip } from './match.mjs';
 import { describeItem, describeTimeline, drop, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
 import { above } from './room.mjs';
-import { current, happened, partsOf, stand } from './shifts.mjs';
+import { current, happened, stand } from './shifts.mjs';
 import { fmt, toFrames } from './time.mjs';
 import { titleXml } from './title.mjs';
 
@@ -68,10 +71,8 @@ export class Editor {
       const f = this.t(at[2]);
       return t.items.find((i) => i.start <= f && f < i.end) || refuse(`There is no clip on ${t.tag} at ${this.show(f)}.`);
     }
-    const id = parseInt(s.replace(/^[#=]/, ''), 10); // "=8": that one, as it is right now, see shifts.mjs
-    const parts = (s.startsWith('=') ? [id] : partsOf(id, this.base, this.who)).map((x) => this.tl.items.find((i) => i.id === x)).filter(Boolean);
-    if (parts.length > 1) refuse(`#${id} was cut in the meantime. Its parts: ${parts.map((i) => describeItem(i, this.fps, { lane: true })).join('; ')}. Say which one.`);
-    return parts[0] || refuse(`There is no clip #${s.replace(/^[#=]/, '')} in the timeline (ids change after cuts and undo; look again).`);
+    const id = parseInt(s.replace(/^#/, ''), 10);
+    return this.tl.items.find((i) => i.id === id) || refuse(`There is no clip #${s.replace(/^#/, '')} in the timeline (ids change after cuts and undo; look again).`);
   }
 
   /** The same, without a word if there is none. */
@@ -200,11 +201,11 @@ export class Editor {
     }
   }
 
-  // Move everything from a point on. No track means all of them, markers included.
-  async shift(from, by, track) {
+  // Move everything from a point on. No track means all of them, markers included, but not `still`.
+  async shift(from, by, track, still = []) {
     if (!by) return;
     const tid = track ? track.id : -1;
-    const later = this.tl.items.filter((i) => i.start >= from && (!track || i.track === track.id));
+    const later = this.tl.items.filter((i) => i.start >= from && (track ? i.track === track.id : !still.some((t) => t.id === i.track)));
     if (!later.length) return;
     const first = await this.call('timeline', 'requestSpacerStartOperation', tid, from);
     if (!(first > -1)) refuse(`Kdenlive could not pick up the clips after ${this.show(from)}.`);
@@ -260,9 +261,86 @@ export class Editor {
     };
     await lock(true);
     await this.clear(this.tl.tracks, from, to);
-    if (o.close !== false) await this.shift(to, from - to);
+    if (o.close !== false) await this.shift(to, from - to, undefined, keep);
     await lock(false);
-    this.note(`removed ${this.show(from)}–${this.show(to)}${o.close === false ? ', leaving the gap' : ' and closed the gap'}${keep.length ? `; ${keep.map((t) => t.tag).join(', ')} runs on` : ''}`);
+    if (!o.told) this.note(`removed ${this.show(from)}–${this.show(to)}${afterwards(o)}`);
+  }
+
+  // --- by ear ----------------------------------------------------------------
+
+  /** The tracks an op has to listen to. */
+  earsOn(o) {
+    const ids = (tracks) => list(tracks).map((t) => this.track(t)).map((t) => (t.audio ? t.id : refuse(`${t.tag} has no sound; name the audio track.`)));
+    if (o.do === 'duck') return ids(o.under);
+    if (o.do !== 'remove' || !o.pauses) return [];
+    const keep = list(o.keep).map((t) => this.track(t).id);
+    return o.of !== undefined ? ids(o.of) : this.tl.tracks.filter((t) => t.audio && !t.off && !keep.includes(t.id)).map((t) => t.id);
+  }
+
+  async hear(o) {
+    this.bin ??= (await readProject(this.c)).bin;
+    return voices(this.c, { tl: this.tl, bin: this.bin, tracks: this.earsOn(o), from: o.from === undefined ? 0 : this.t(o.from), to: o.to === undefined ? Infinity : this.t(o.to), fps: this.fps });
+  }
+
+  /** An op that is several steps for the eye, as these steps. */
+  async spread(o) {
+    if (o.do === 'cut' && Array.isArray(o.at)) return o.at.length ? o.at.map((at) => ({ ...o, at })) : refuse('cut needs "at".');
+    if (o.do !== 'remove' || !(o.ranges || o.pauses)) return null;
+    let what = 'section';
+    let ranges = [];
+    if (o.ranges) ranges = o.ranges.map((r) => (Array.isArray(r) && r.length === 2 ? r.map(this.t) : refuse('ranges is a list of [from, to].')));
+    else {
+      what = 'pause';
+      const leave = Math.round(this.t(o.leave ?? 0.2) / 2);
+      const least = Math.max(2 * leave + 2, this.t(o.pauses === true ? 0.5 : o.pauses));
+      const { clips, pauses } = await this.hear(o);
+      const edges = new Set(clips.flatMap(({ i }) => [i.start, i.end]));
+      // A little air stays between the words, but none where a clip begins or ends.
+      ranges = pauses.filter(([a, b]) => b - a >= least).map(([a, b]) => [edges.has(a) ? a : a + leave, edges.has(b) ? b : b - leave]);
+      if (!clips.length) refuse('There is no sound to listen to there.');
+      if (!ranges.length) refuse(`There is no pause of ${this.show(least)} or more.${clips.some((x) => x.limit === null) ? ` ${clips.filter((x) => x.limit === null).map((x) => `${x.i.name} on ${x.i.tag}`).slice(0, 3).join(', ')} is never quiet: name the track with the voice in "of", and music that is to run on in "keep".` : ''}`);
+    }
+    ranges = ranges.sort((a, b) => a[0] - b[0]).reduce((all, [a, b]) => (all.length && a <= all.at(-1)[1] ? ((all.at(-1)[1] = Math.max(b, all.at(-1)[1])), all) : [...all, [a, b]]), []);
+    if (!ranges.length || ranges.some(([a, b]) => b <= a)) refuse('remove needs from < to.');
+    const sum = ranges.reduce((s, [a, b]) => s + b - a, 0);
+    const many = ranges.length > 40;
+    this.note(`took out ${ranges.length} ${what}${ranges.length > 1 ? 's' : ''}, ${(sum / this.fps).toFixed(1)} s together${afterwards(o)}: ${(many ? ranges.slice(0, 40) : ranges).map((r) => r.map(this.show).join('–')).join(', ')}${many ? ` …${ranges.length - 40} more` : ''} (times from before)`);
+    // From left to right: what comes later is still in one piece then, and quick to move.
+    let gone = 0;
+    return ranges.map(([a, b]) => {
+      const part = { do: 'remove', from: `=${a - gone}f`, to: `=${b - gone}f`, keep: o.keep, close: o.close, told: true };
+      if (o.close !== false) gone += b - a;
+      return part;
+    });
+  }
+
+  // Music goes down while somebody talks and comes up again where nobody does for a while.
+  async duck(o) {
+    if (o.under === undefined) refuse('duck needs "under", the track with the voice.');
+    if (o.clip === undefined && o.track === undefined) refuse('duck needs "clip" or "track", the music.');
+    const music = o.clip !== undefined ? list(o.clip).map((r) => this.clip(r)).map((i) => (i.audioTrack ? i : i.partner) ?? refuse(`${i.name} has no sound in the timeline.`)) : list(o.track).flatMap((t) => this.track(t).items.filter((i) => i.audioTrack));
+    if (!music.length) refuse('There is no music on that track.');
+    const [by, fade, rest] = [-Math.abs(o.db ?? 12), Math.max(1, this.t(o.fade ?? 0.4)), this.t(1.5)];
+    const { sounds } = await this.hear(o);
+    const talk = [];
+    for (const [a, b] of sounds) {
+      if (talk.length && a - talk.at(-1)[1] < rest + 2 * fade) talk.at(-1)[1] = Math.max(b, talk.at(-1)[1]);
+      else talk.push([a, b]);
+    }
+    for (const i of music) {
+      const near = talk.filter(([a, b]) => a - fade < i.end && b + fade > i.start);
+      if (!near.length) {
+        this.note(`${i.tag}#${i.id} ${i.name}: nobody talks there, so it stays as it is`);
+        continue;
+      }
+      const now = parseKeys((await this.stack(i)).scene.effects.find((e) => e.attrs.id === 'volume')?.props.level ?? '0');
+      const level = Math.max(...now.map((k) => k.v[0]));
+      const low = Math.round((level + by) * 10) / 10;
+      const at = (f) => near.reduce((v, [a, b]) => Math.min(v, f <= a - fade || f >= b + fade ? level : f < a ? level + ((low - level) * (f - a + fade)) / fade : f > b ? low + ((level - low) * (f - b)) / fade : low), level);
+      const turns = [i.start, ...near.flatMap(([a, b]) => [a - fade, a, b, b + fade]).filter((f) => f > i.start && f < i.end - 1), i.end - 1];
+      await this.effect({ clip: i.id, id: 'volume', set: { level: [...new Set(turns)].map((f) => [`${f - i.start}f`, Math.round(at(f) * 10) / 10]) }, told: true });
+      this.note(`${i.tag}#${i.id} ${i.name}: ${level} dB, and ${low} dB while somebody talks: ${near.map(([a, b]) => `${this.show(Math.max(a, i.start))}–${this.show(Math.min(b, i.end))}`).join(', ')}`, i.id);
+    }
   }
 
   async delete(o) {
@@ -503,11 +581,11 @@ export class Editor {
     }
   }
 
-  value(id, name, v, i, scene) {
+  value(id, name, v, i, scene, now = '') {
     if (!isKeyed(v)) {
       const plain = typeof v === 'boolean' ? (v ? '1' : '0') : String(v);
-      // Kdenlive ignores a bare number where it expects keyframes.
-      return isAnimated(this.c.inst.exe, id, name) && !plain.includes('=') ? `${scene.in}=${plain}` : plain;
+      // Kdenlive ignores a bare number where it expects keyframes. More settings have them in newer versions.
+      return (isAnimated(this.c.inst.exe, id, name) || /^\s*-?\d+[^\d=\s]?=/.test(now)) && !plain.includes('=') ? `${scene.in}=${plain}` : plain;
     }
     const keys = v.map(([t, x, ease]) => {
       if (ease !== undefined && !(ease in EASE)) refuse(`Unknown ease "${ease}". Choose from: ${Object.keys(EASE).join(', ')}.`);
@@ -560,7 +638,7 @@ export class Editor {
           if (o.remove) return scene.effects.splice(scene.effects.indexOf(e), 1);
           for (const [k, v] of Object.entries(o.set || {})) {
             if (!(k in e.props)) refuse(`${o.id} has no setting "${k}". It has: ${settings(e)}.`);
-            e.props[k] = this.value(o.id, k, v, i, scene);
+            e.props[k] = this.value(o.id, k, v, i, scene, e.props[k]);
           }
           if (o.on !== undefined) e.off = !o.on;
         });
@@ -573,7 +651,51 @@ export class Editor {
         const [got, want] = [parseKeys(e.props[k] ?? '')[0]?.v[0], Number(v)];
         if (!isKeyed(v) && Number.isFinite(want) && !(Math.abs(got - want) <= Math.abs(want) * 0.01 + 1e-3)) refuse(`${o.id}: Kdenlive turned ${k} ${v} into ${e.props[k]}; it is probably out of range.`);
       }
-      this.note(o.remove ? `removed ${o.id} from #${i.id} ${i.name}` : `${o.id} on ${i.tag}#${i.id}: ${settings(e)}${e.off ? ' (off)' : ''}`, i.id);
+      if (!o.told) this.note(o.remove ? `removed ${o.id} from #${i.id} ${i.name}` : `${o.id} on ${i.tag}#${i.id}: ${settings(e)}${e.off ? ' (off)' : ''}`, i.id);
+    }
+  }
+
+  // --- by eye ----------------------------------------------------------------
+
+  /** The clips an op measures the picture of: [the example, ...the others]. */
+  eyesOn(o) {
+    if (o.like === undefined) refuse('match needs "like", the clip that looks right.');
+    const picture = (i) => (i.audioTrack ? i.partner : i) ?? refuse(`${i.name} on ${i.tag} has no picture.`);
+    const like = picture(this.clip(o.like));
+    const all = o.clip !== undefined ? list(o.clip).map((r) => picture(this.clip(r))) : o.track !== undefined ? list(o.track).flatMap((t) => this.track(t).items).filter((i) => i.binId && !i.audioTrack) : refuse('match needs "clip" or "track".');
+    return [like, ...new Set(all.filter((i) => i !== like))];
+  }
+
+  async measure(i) {
+    this.bin ??= (await readProject(this.c)).bin;
+    const b = this.bin.find((x) => x.id === String(i.binId));
+    if (!b || !/^(video|image)/.test(b.kind)) refuse(`${i.name} is a ${b?.kind ?? 'clip'}, not footage, so its colours are not measured.`);
+    return lookOfClip(tool(this.c.inst, 'ffmpeg'), i, b.file, b.kind === 'image', this.fps);
+  }
+
+  async measureAll(o) {
+    const clips = this.eyesOn(o);
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      for (let i; (i = clips.shift()); ) await this.measure(i);
+    }));
+  }
+
+  // Brightness, contrast and cast like another clip, with the effect the user would take for it.
+  async match(o) {
+    const [like, ...others] = this.eyesOn(o);
+    if (!others.length) refuse('There is no other clip to match.');
+    const wheels = (s) => s.effects.find((e) => e.attrs.id === 'lift_gamma_gain' && !e.off)?.props;
+    const p = wheels((await this.stack(like)).scene);
+    const grade = p && ['r', 'g', 'b'].map((c) => Object.fromEntries(['lift', 'gamma', 'gain'].map((k) => [k, parseKeys(p[`${k}_${c}`] ?? (k === 'lift' ? '0' : '1'))[0].v[0]])));
+    const want = lookOf(await this.measure(like), grade);
+    for (const i of others) {
+      const is = lookOf(await this.measure(i));
+      const b = balance(is, want, o.strength);
+      const round = (x) => Math.round(x * 1000) / 1000;
+      const set = Object.fromEntries(['r', 'g', 'b'].flatMap((c, n) => ['lift', 'gamma', 'gain'].map((k) => [`${k}_${c}`, round(b.grade[n][k])])));
+      await this.effect({ clip: i.id, id: 'lift_gamma_gain', set, told: true });
+      const row = (k) => `${k} ${['r', 'g', 'b'].map((c) => set[`${k}_${c}`]).join(' ')}`;
+      this.note(`${i.tag}#${i.id} ${i.name} like #${like.id}: ${inWords(is, b, o.strength !== undefined)}; ${row('lift')}, ${row('gamma')}, ${row('gain')}`, i.id);
     }
   }
 
@@ -605,7 +727,9 @@ export class Editor {
 
 const settings = (e) => Object.entries(e.props).filter(([k]) => !k.startsWith('kdenlive:')).map(([k, v]) => `${k}=${v.length > 80 ? v.slice(0, 80) + '…' : v}`).join(', ');
 
-const OPS = { place: 'place', cut: 'cut', trim: 'trim', move: 'move', delete: 'delete', remove: 'remove', gap: 'gap', slip: 'slip', speed: 'speed', fade: 'fade', crossfade: 'crossfade', enable: 'enable', track: 'track_set', marker: 'marker', animate: 'animate', transform: 'transform', effect: 'effect', volume: 'volume' };
+const afterwards = (o) => `${o.close === false ? ', leaving the gap' : ' and closed the gap'}${list(o.keep).length ? `; ${list(o.keep).join(', ')} runs on` : ''}`;
+
+const OPS = { place: 'place', cut: 'cut', trim: 'trim', move: 'move', delete: 'delete', remove: 'remove', gap: 'gap', slip: 'slip', speed: 'speed', fade: 'fade', crossfade: 'crossfade', enable: 'enable', track: 'track_set', marker: 'marker', animate: 'animate', transform: 'transform', effect: 'effect', volume: 'volume', duck: 'duck', match: 'match' };
 
 // What the pointer says while an op is being done, and where it goes for it. Never raises: if an op
 // makes no sense, the op itself says so.
@@ -631,6 +755,7 @@ export function scene(ed, o) {
         return { at: { track, from: f, to: f }, say: `cutting at ${ed.show(f)}` };
       }
       case 'remove':
+        if (o.pauses || o.ranges) return { at: { from: t(o.from ?? 0), to: o.to === undefined ? Math.max(0, ...ed.tl.items.map((i) => i.end)) : t(o.to) }, say: o.pauses ? 'listening for pauses' : `taking out ${o.ranges.length} sections` };
         return { at: { from: t(o.from), to: t(o.to) }, say: `taking out ${ed.show(t(o.from))}–${ed.show(t(o.to))}` };
       case 'gap':
         return { at: { track: o.track !== undefined ? on(o.track) : -1, from: t(o.at), to: t(o.at) }, say: `making room at ${ed.show(t(o.at))}` };
@@ -640,10 +765,14 @@ export function scene(ed, o) {
         return { at: { track: on(o.track), from: 0, to: 0 }, say: 'setting up the track' };
       case 'add_track':
         return { say: 'adding a track' };
+      case 'match': {
+        const [, ...clips] = ed.eyesOn(o);
+        return { at: { clips: clips.map((i) => i.id) }, say: `matching the colours of ${clips.length > 1 ? `${clips.length} clips` : short(clips[0]?.name ?? '')}` };
+      }
       default: {
         const clips = list(o.clip).map((r) => ed.clip(r));
         const name = clips.length > 1 ? `${clips.length} clips` : short(clips[0]?.name ?? '');
-        const doing = { trim: 'trimming', move: 'moving', slip: 'slipping', delete: 'deleting', speed: 'changing the speed of', fade: 'fading', crossfade: 'cross-fading', enable: o.on ? 'switching on' : 'switching off', animate: 'animating', transform: 'placing', volume: 'setting the volume of' }[o.do];
+        const doing = { trim: 'trimming', move: 'moving', slip: 'slipping', delete: 'deleting', speed: 'changing the speed of', fade: 'fading', crossfade: 'cross-fading', enable: o.on ? 'switching on' : 'switching off', animate: 'animating', transform: 'placing', volume: 'setting the volume of', duck: 'listening, then lowering' }[o.do];
         return { at: clips.length ? { clips: clips.map((i) => i.id) } : { track: on(o.track), from: 0, to: 0 }, say: o.do === 'effect' ? `${o.remove ? 'removing' : 'setting'} ${o.id}` : `${doing} ${name}` };
       }
     }
@@ -690,16 +819,30 @@ async function carryOut(ed, { ops, label, agent, quick }, me) {
 
   // Each op is a step the user can follow: the pointer goes there, then it happens. Kdenlive stands
   // still during an edit, so it is given a moment in between to draw.
-  const steps = ops.flatMap((o, n) => (o.do === 'cut' && Array.isArray(o.at) ? o.at.map((at) => ({ ...o, at, n })) : [{ ...o, n }]));
-  if (steps.length < ops.length) refuse('cut needs "at".');
-  let pace = quick ? 40 : Math.round(Math.min(240, Math.max(40, 1400 / steps.length)) / (crew.othersWait() ? 2 : 1));
+  const steps = ops.map((o, n) => ({ ...o, n }));
+  const total = steps.length + ops.reduce((n, o) => n + Math.max(0, list(o.do === 'cut' ? o.at : o.ranges).length - 1), 0);
+  const speed = (n) => (quick ? 40 : Math.round(Math.min(240, Math.max(40, 1400 / n)) / (crew.othersWait() ? 2 : 1)));
+  let pace = speed(total);
+  // Measuring takes a moment, and then it is known. Kdenlive does not have to stand still for it.
+  for (const o of ops) {
+    if (o.pauses || o.do === 'duck') await ed.hear(o).catch(() => {});
+    if (o.do === 'match') await ed.measureAll(o).catch(() => {});
+  }
 
   await c.request('transaction', { label: label || names.join(', '), agent }, 10000, 20000);
   try {
-    for (let o of steps) {
+    while (steps.length) {
+      let o = steps.shift();
       try {
+        const parts = await ed.spread(o);
+        if (parts) {
+          const every = Math.ceil(parts.length / 60); // hundreds of steps go by faster than anybody could see
+          steps.unshift(...parts.map((p, i) => ({ ...p, n: o.n, unseen: i % every > 0 })));
+          if (o.pauses && pace) pace = speed(steps.length);
+          continue;
+        }
         if (o.title && o.track === undefined) o = await ed.upper(o);
-        const now = crew.watched() && pace ? scene(ed, o) : null;
+        const now = crew.watched() && pace && !o.unseen ? scene(ed, o) : null;
         if (now) {
           me.point(now.at, now.say, { pace });
           await c.send('action', { name: 'claude_show' }).catch(() => (pace = 0));

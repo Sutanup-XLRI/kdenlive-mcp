@@ -90,21 +90,19 @@ async function hear(ffmpeg, i, file, fps) {
   return { levels, ...(divide(all) ?? { limit: null }) };
 }
 
-const audible = (tl, tracks, from, to) => tl.tracks.filter((t) => t.audio && (tracks ? tracks.includes(t.id) : !t.off)).flatMap((t) => t.items.map((i) => ({ i, t }))).filter(({ i }) => i.end > from && i.start < to && i.speed >= 0 !== false);
-
-/** Where there is talking (or any other sound) on some tracks, in frames: {clips, sounds, pauses}. */
+/** Where there is something to hear on some tracks, and where not, in frames: {clips, sounds, pauses}. */
 export async function voices(c, { tl, bin, tracks, from = 0, to = Infinity, fps }) {
   const ffmpeg = tool(c.inst, 'ffmpeg');
   const files = new Map(bin.map((b) => [String(b.id), b.file]));
   const clips = [];
   await Promise.all(
-    audible(tl, tracks, from, to).map(async ({ i, t }) => {
+    tl.tracks.filter((t) => tracks.includes(t.id)).flatMap((t) => t.items).map(async (i) => {
       const file = files.get(String(i.binId));
-      if (!file || !fs.existsSync(file) || i.speed < 0) return;
+      if (i.end <= from || i.start >= to || i.disabled || i.speed < 0 || !file || !fs.existsSync(file)) return;
       const h = await hear(ffmpeg, i, file, fps);
       const frame = (n) => Math.round(i.start + (n / STEP) * fps);
       const all = h.limit === null ? [[0, h.levels.length]] : sounds(h.levels, h.limit);
-      clips.push({ i, t, ...h, sounds: all.map(([a, b]) => [Math.max(from, frame(a)), Math.min(to, i.end, frame(b))]).filter(([a, b]) => b > a) });
+      clips.push({ i, ...h, sounds: all.map(([a, b]) => [Math.max(from, frame(a)), Math.min(to, i.end, frame(b))]).filter(([a, b]) => b > a) });
     }),
   );
   clips.sort((a, b) => a.i.start - b.i.start);
@@ -188,31 +186,31 @@ function onsets(pcm) {
     if (n > reach) sum -= flux[n - reach - 1];
     out[n] = Math.max(0, flux[n] - sum / (2 * reach + 1));
   }
-  const spread = Math.sqrt(out.reduce((s, x) => s + x * x, 0) / (out.length || 1)) || 1;
-  return out.map((x) => x / spread);
+  const spread = Math.sqrt(out.reduce((s, x) => s + x * x, 0) / (out.length || 1));
+  return spread < 0.1 ? new Float32Array(0) : out.map((x) => x / spread); // a steady tone never starts
 }
 
 /** The beat of music (after Ellis 2007): {beats, hits} in seconds and `pace` per minute, or null if it has none. */
 export function beat(pcm) {
   const o = onsets(pcm);
   if (o.length < 4 * STEP) return null;
-  // The distance at which the starts of sounds repeat, near the pace people tap to.
-  const alike = (lag) => {
+  // The distance at which the starts of sounds repeat, over and over, near the pace people tap to.
+  const soft = o.map((x, n) => (2 * x + (o[n - 1] ?? 0) + (o[n + 1] ?? 0)) / 4);
+  const alike = Float32Array.from({ length: 482 }, (_, lag) => {
     let s = 0;
-    for (let n = lag; n < o.length; n++) s += o[n] * o[n - lag];
-    return s / (o.length - lag);
-  };
-  const all = Float32Array.from({ length: 122 }, (_, n) => (n < 28 ? 0 : alike(n)));
-  const middle = all.slice(28).sort()[47];
-  let best = 0;
+    for (let n = lag; n < soft.length; n++) s += soft[n] * soft[n - lag];
+    return s / (soft.length - lag || 1);
+  });
+  const usual = alike.slice(28).reduce((s, x) => s + x, 0) / (alike.length - 28);
+  const between = (x) => alike[Math.floor(x)] + (alike[Math.floor(x) + 1] - alike[Math.floor(x)]) * (x % 1);
+  let period = 0;
   let most = 0;
-  for (let lag = 29; lag < 121; lag++) {
-    const w = all[lag] * Math.exp(-0.5 * (Math.log2(lag / 50) / 0.9) ** 2);
-    if (w > most && all[lag] >= all[lag - 1] && all[lag] >= all[lag + 1]) [best, most] = [lag, w];
+  for (let p = 30; p <= 120; p += 0.1) {
+    const again = (between(p) + between(2 * p) + between(3 * p) + between(4 * p)) / 4;
+    const w = again * Math.exp(-0.5 * (Math.log2(p / 50) / 0.9) ** 2);
+    if (w > most && again > 1.3 * usual) [period, most] = [p, w];
   }
-  if (!best || all[best] < 1.6 * middle) return null;
-  const [l, m, r] = [all[best - 1], all[best], all[best + 1]];
-  const period = best + (l - r) / (2 * (l - 2 * m + r) || 1);
+  if (!period) return null;
   // The best row of beats: on strong starts, evenly apart.
   const score = new Float32Array(o.length);
   const from = new Int32Array(o.length).fill(-1);
@@ -228,7 +226,7 @@ export function beat(pcm) {
   for (let n = Math.max(0, Math.floor(o.length - period)); n < o.length; n++) if (score[n] > score[at]) at = n;
   const beats = [];
   for (; at >= 0; at = from[at]) beats.unshift(at);
-  const late = 1.5; // a start is seen when half the window has it
+  const late = 3; // a start is seen as soon as it comes into the window
   const hits = [...o.keys()].filter((n) => o[n] > 3 && o[n] >= Math.max(...o.slice(Math.max(0, n - 100), n + 100))).sort((a, b) => o[b] - o[a]).slice(0, 10).sort((a, b) => a - b);
   return { pace: (60 * STEP) / period, beats: beats.map((n) => (n + late) / STEP), hits: hits.map((n) => (n + late) / STEP) };
 }
@@ -245,7 +243,7 @@ async function rhythm(c, i, file, fps) {
 // ---- in words
 
 /** The answer to `listen`. */
-export async function listen(c, a) {
+export async function listen(c, a, point) {
   const { fps } = await projectInfo(c);
   const tl = await readTimeline(c);
   const { bin } = await readProject(c);
@@ -254,8 +252,10 @@ export async function listen(c, a) {
   const to = a.to === undefined ? Infinity : toFrames(a.to, fps);
   const wanted = a.track === undefined ? undefined : [a.track].flat().map((x) => tl.tracks.find((t) => t.audio && [t.tag, t.name].some((n) => n?.toLowerCase() === String(x).toLowerCase()))?.id ?? refuse(`There is no audio track "${x}". Audio tracks: ${tl.tracks.filter((t) => t.audio).map((t) => t.tag).join(', ')}.`));
   const least = Math.round((a.pause ?? 0.5) * fps);
+  const end = Math.max(from, ...tl.items.map((i) => i.end));
   const out = [];
   for (const t of tl.tracks.filter((x) => x.audio && (wanted ? wanted.includes(x.id) : x.items.some((i) => i.end > from && i.start < to)))) {
+    point({ track: t.id, from, to: Math.min(to, end) });
     const { clips, pauses } = await voices(c, { tl, bin, tracks: [t.id], from, to, fps });
     if (!clips.length) {
       out.push(`${t.tag}: nothing to hear.`);

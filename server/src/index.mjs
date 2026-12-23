@@ -13,6 +13,7 @@ import { edit } from './edit.mjs';
 import { graphic } from './graphic.mjs';
 import { claim, undo } from './history.mjs';
 import { open, prepare, sweepScratch } from './launch.mjs';
+import { listen } from './listen.mjs';
 import { background, frames, render, renderStatus } from './look.mjs';
 import * as panel from './panel.mjs';
 import { backupOnce, describeBin, describeProject, projectInfo, projectName, resolveHere } from './project.mjs';
@@ -32,13 +33,14 @@ title {text, at, [length=4, track=next free one above the footage, position:"cen
 cut {at: time|[times], [track|clip]}  – default: all unlocked tracks
 trim {clip, [start], [end], [ripple]}  – new timeline start/end
 move {clip, [at|by], [track]}   slip {clip, by}   delete {clip|[clips], [ripple]}
-remove {from, to, [keep: track|[tracks] that run on uncut, such as music], [close=true]}  – cuts a section out of all tracks and closes up
+remove {from, to | ranges:[[from, to],…] | pauses: seconds, e.g. 0.5, [of: track with the voice], [leave=0.2], [from, to]; [keep: track|[tracks] that run on uncut, such as music], [close=true]}  – cuts sections, or every pause that long, out of all tracks and closes up; all times as they are before
 gap {at, length, [track]}   speed {clip, percent, [keep_pitch]}   enable {clip, on}  – a clip on an audio track: just its sound
 fade {clip, [in], [out]}   crossfade {clip, [length=1, 0 removes it], [side:"start"|"end"]}
 animate {clip, [in, out: left|right|top|bottom|fade|zoom|pop|spin, joined with "+"], [duration=0.5, out_duration], [ease: smooth|linear|fast|spring|bounce|soft], [zoom:{from=1,to=1.15,x,y (focus %), start, duration, ease}], [keys:[{t, x, y (px offset), scale, rotate, opacity 0-1, ease}]]}
 transform {clip, [scale, x, y (centre %), rotate, opacity]}  – resting size and place, e.g. picture-in-picture
 effect {clip|track, id, [set:{param: value | [[t, value, ease]]}], [remove], [on]}  – find ids and params with kdenlive find
-volume {clip, db: number|[[t, db]]}
+match {clip|[clips]|track, like: a clip that looks right, best of the same scene, [strength=0-1]}  – measures the pictures and evens out brightness, contrast and cast with lift_gamma_gain; then look
+volume {clip, db: number|[[t, db]]}   duck {clip|track: the music, under: track with the voice, [db=-12], [fade=0.4]}  – music goes down wherever somebody talks
 marker {at, text, [category 0-9], [delete]}   track {track, [name, lock, off]}   add_track {kind:"video"|"audio", [name, above|below: track]}
 place and title also take animate:{…}. keys/effect ease: linear|hold|soft|in|out|fast-in|fast-out|spring-in|spring|bounce-in|bounce.`;
 
@@ -70,6 +72,13 @@ const TOOLS = [
     title: 'See the picture',
     description: 'See the finished picture at one or more timeline times or at "playhead" (up to 9, as one contact sheet), or the Kdenlive window itself. Does not move the user\'s playhead.',
     inputSchema: { type: 'object', properties: { at: { type: 'array', items: time, maxItems: 9 }, width: { type: 'integer', description: 'pixels per picture (default 768, or 480 for several)' }, window: { type: 'boolean' } } },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'listen',
+    title: 'Listen to the sound',
+    description: 'Measure the sound on the timeline: how loud each clip is, where the pauses are, and with beats:true the pace and beat of music, to cut on. It hears loudness, not words.',
+    inputSchema: { type: 'object', properties: { from: time, to: time, track: { type: 'string', description: 'default: all with sound' }, pause: { type: 'number', description: 'shortest pause in seconds (default 0.5)' }, beats: { type: 'boolean' }, agent: { type: 'string' } } },
     annotations: { readOnlyHint: true },
   },
   {
@@ -152,7 +161,7 @@ async function withKdenlive(f, { changes = false } = {}) {
 }
 
 // A time in a helper's call, as it is now. Claude itself is only told what moved: it may know already.
-const mine = (t, a, me, fps) => (a.agent ? currentTime(t, me.base, a.agent, fps) : t);
+const mine = (t, a, me, fps) => (a.agent && t !== undefined ? currentTime(t, me.base, a.agent, fps) : t);
 
 // Tell about the safety copy once, with the first answer that succeeds.
 let copied = '';
@@ -171,7 +180,7 @@ async function timelineTool(a, me) {
     await crew.calm();
     seen = place(c);
     const { fps } = await projectInfo(c);
-    const r = await describeProject(c, { from: a.from === undefined ? 0 : toFrames(mine(a.from, a, me, fps), fps), to: a.to === undefined ? Infinity : toFrames(mine(a.to, a, me, fps), fps), bin: a.bin !== false });
+    const r = await describeProject(c, { from: toFrames(mine(a.from, a, me, fps) ?? 0, fps), to: a.to === undefined ? Infinity : toFrames(mine(a.to, a, me, fps), fps), bin: a.bin !== false });
     me.point(r.picked.length ? { clips: r.picked } : { from: r.playhead, to: r.playhead }, 'reading the timeline');
     return `${r.here}\n${r.project}`;
   });
@@ -199,6 +208,15 @@ async function lookTool(a, me) {
     const { at } = await resolveHere(c, { at: a.at.map((t) => mine(t, a, me, fps)) });
     const r = await frames(c, at, a.width);
     return [{ type: 'text', text: r.text }, { type: 'image', data: r.data, mimeType: r.mimeType }];
+  });
+}
+
+async function listenTool(a, me) {
+  return withKdenlive(async (c) => {
+    await crew.calm();
+    const { fps } = await projectInfo(c);
+    const { from, to } = await resolveHere(c, { from: mine(a.from, a, me, fps), to: mine(a.to, a, me, fps) });
+    return listen(c, { ...a, from, to }, (at) => me.point(at, a.beats ? 'listening for the beat' : 'listening'));
   });
 }
 
@@ -337,7 +355,7 @@ async function advancedTool(a) {
   }, { changes: ['call', 'action'].includes(a.do) });
 }
 
-const HANDLERS = { timeline: timelineTool, edit: editTool, look: lookTool, graphic: graphicTool, kdenlive: kdenliveTool, window: windowTool, advanced: advancedTool };
+const HANDLERS = { timeline: timelineTool, edit: editTool, look: lookTool, listen: listenTool, graphic: graphicTool, kdenlive: kdenliveTool, window: windowTool, advanced: advancedTool };
 
 const server = new Server({ name: 'kdenlive', version: VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { animate } from '../server/src/animate.mjs';
 import { align, effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
+import { beat, divide, loudness, sounds } from '../server/src/listen.mjs';
+import { balance, graded, lookOf } from '../server/src/match.mjs';
 import { above, complete } from '../server/src/room.mjs';
 import { STYLE_NAMES, lengthOf, styled } from '../server/src/styles.mjs';
 import { fmt, stretch, toFrames } from '../server/src/time.mjs';
@@ -159,10 +161,10 @@ test('titles and graphics go on the lowest free track above the footage', () => 
 });
 
 test('helpers at work at the same time stay in step when one of them shortens the film', async () => {
-  const { current, currentTime, happened, heard, news, partsOf, stand, forget } = await import('../server/src/shifts.mjs');
+  const { current, currentTime, happened, heard, news, stand, forget } = await import('../server/src/shifts.mjs');
   forget();
   const fps = 25;
-  const ed = { fps, tl: { items: [{ id: 5 }, { id: 20 }, { id: 30, track: 3, start: 0 }] }, t: (v) => toFrames(v, fps), track: (x) => ({ id: { V1: 1, V2: 2, A2: 3 }[x] ?? assert.fail(x) }), look: (r) => (String(r).startsWith('A2') ? { track: 3, start: 0 } : null) };
+  const ed = { fps, tl: { items: [{ id: 5, start: 0, end: 125 }, { id: 20, start: 125, end: 400 }, { id: 30, track: 3, start: 0, end: 900 }] }, t: (v) => toFrames(v, fps), track: (x) => ({ id: { V1: 1, V2: 2, A2: 3 }[x] ?? assert.fail(x) }), look: (r) => (String(r).startsWith('A2') ? { track: 3, start: 0 } : null) };
   heard(''); // Claude has read the timeline and starts three helpers
   await new Promise((r) => setTimeout(r, 2));
   const cuts = stand('Cuts');
@@ -182,8 +184,9 @@ test('helpers at work at the same time stay in step when one of them shortens th
   assert.deepEqual(f([{ do: 'fade', clip: 'V1@16', in: 1 }]), [{ do: 'fade', clip: 'V1@=263f', in: 1 }]);
   assert.deepEqual(f([{ do: 'fade', clip: 'A2@16', in: 1 }]), [{ do: 'fade', clip: 'A2@16', in: 1 }], 'the music did not move');
   assert.deepEqual(f([{ do: 'volume', clip: 'A2@1', db: [[0, -4], [16, -14]] }])[0].db, [['0f', -4], ['263f', -14]], 'but its volume follows the film');
-  assert.deepEqual(partsOf(5, base, 'Titles'), [5, 19, 20]);
-  assert.deepEqual(f([{ do: 'effect', clip: 5, id: 'grayscale' }]), [{ do: 'effect', clip: ['=5', '=20'], id: 'grayscale' }], 'the parts that are still there');
+  assert.deepEqual(f([{ do: 'effect', clip: 5, id: 'grayscale' }]), [{ do: 'effect', clip: [5, 20], id: 'grayscale' }], 'the parts that are still there');
+  assert.deepEqual(f([{ do: 'fade', clip: 19 }]), [{ do: 'fade', clip: 20 }], 'the only part that is left');
+  assert.throws(() => f([{ do: 'fade', clip: 5 }]), /#5 was cut in the meantime\. Its parts: #5 0:00–0:05, #20 0:05–0:16\./);
   assert.equal(news(base, 'Titles'), 'Meanwhile Cuts moved the film: what was at 0:08 is now at 0:05, what was at 0:13.48 is now at 0:08. Your times in this call were moved along. From now on use the new ones; clips that were cut have new ids.');
 
   // Calls written in one go know the same; the next answer of the model knows what it was told.
@@ -196,4 +199,52 @@ test('helpers at work at the same time stay in step when one of them shortens th
   assert.equal(news(cuts, 'Cuts'), '');
   assert.match(news(stand(''), ''), /^Meanwhile Cuts moved the film: [^.]*0:13\.48[^.]*\d\.$/);
   forget();
+});
+
+test('hearing: words and pauses, and the beat of music', () => {
+  // Speech at 16000 samples a second: a hum with breaks, over a little noise.
+  const rate = 16000;
+  const said = [[0.5, 2], [2.08, 3], [4.5, 6]];
+  let seed = 1;
+  const noise = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5) * 30;
+  const pcm = Int16Array.from({ length: 7 * rate }, (_, n) => (said.some(([a, b]) => n >= a * rate && n < b * rate) ? 9000 * Math.sin(n / 9) : 0) + noise());
+  const levels = loudness(pcm, rate);
+  const { quiet, loud, limit } = divide(levels);
+  assert.ok(quiet < limit && limit < loud, `${quiet} < ${limit} < ${loud}`);
+  assert.deepEqual(sounds(levels, limit), [[44, 312], [444, 612]], 'a gap inside a word is none, and words keep a little air');
+  assert.equal(divide(loudness(Int16Array.from({ length: 3 * rate }, (_, n) => 9000 * Math.sin(n / 9)), rate)).limit, null, 'a hum that never stops has no pauses');
+
+  // Music at 12800: a drum every half second, and a softer one in between.
+  const drum = (n, every, late = 0) => Math.exp(-(((n / 12800 - late) % every) + (n / 12800 < late ? every : 0)) * 30);
+  const music = Int16Array.from({ length: 12800 * 12 }, (_, n) => 12000 * drum(n, 0.5) * Math.sin(n / 12) + 3000 * drum(n, 0.5, 0.25) * Math.sin(n / 3));
+  const { pace, beats } = beat(music);
+  assert.ok(Math.abs(pace - 120) < 1, `${pace} per minute`);
+  assert.ok(beats.length > 20 && beats.slice(1).every((b) => Math.abs(b - Math.round(b * 2) / 2) < 0.03), beats.join(' '));
+  assert.equal(beat(Int16Array.from({ length: 12800 * 12 }, (_, n) => 9000 * Math.sin(n / 9))), null, 'a steady tone has no beat');
+});
+
+test('matching colours: a changed picture finds its way back, another one is left mostly alone', () => {
+  let seed = 7;
+  const chance = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  // A picture with a sky, a ground and somebody in it.
+  const scene = () => Float32Array.from(Array.from({ length: 4000 }, () => {
+    const [part, light] = [chance(), 0.75 + chance() * 0.5];
+    const [r, g, b] = part < 0.3 ? [0.55, 0.65, 0.75] : part < 0.8 ? [0.35, 0.3, 0.22] : [0.6, 0.42, 0.33];
+    return [r * light, g * light, b * light];
+  }).flat());
+  const [was, other] = [scene(), scene()];
+  const camera = [{ gain: 0.8, gamma: 0.9, lift: 0.02 }, { gain: 0.9, gamma: 0.95 }, { gain: 1.2, gamma: 1.05, lift: 0.04 }];
+  const px = other.map((x, n) => graded(x, camera[n % 3]));
+  const { grade, sure } = balance(lookOf(px), lookOf(was));
+  const back = lookOf(px, grade);
+  const off = (a, b) => ['r', 'g', 'b'].flatMap((c) => a[c].map((x, n) => Math.abs(x - b[c][n]) / 27)).reduce((s, x) => s + x);
+  assert.ok(off(lookOf(px), lookOf(was)) > 0.05 && off(back, lookOf(was)) < 0.015, `${off(lookOf(px), lookOf(was))} became ${off(back, lookOf(was))}`);
+  assert.ok(sure > 0.9, `${sure}`);
+  // A sheet of orange paper is not a grey one in bad light.
+  const paper = Float32Array.from(Array.from({ length: 4000 }, () => [0.95, 0.6, 0.3].map((x) => x * (0.95 + chance() * 0.1))).flat());
+  const b = balance(lookOf(paper), lookOf(was));
+  assert.ok(b.sure < 0.5, `${b.sure}`);
+  const now = lookOf(paper, b.grade);
+  assert.ok(now.r[4] > now.g[4] * 1.25 && now.g[4] > now.b[4] * 1.4, 'it stays orange');
+  assert.deepEqual(balance(lookOf(was), lookOf(was)).grade.map((g) => Object.values(g).map((x) => +x.toFixed(3))), [[0, 1, 1], [0, 1, 1], [0, 1, 1]]);
 });

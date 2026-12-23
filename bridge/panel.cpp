@@ -1088,6 +1088,7 @@ private:
                 content << QJsonObject{{s("type"), s("text")}, {s("text"), s("<kdenlive-now>\n") + aside.trimmed() + s("\n</kdenlive-now>")}};
             }
             m_claude.say(content, w.id);
+            expect(20000);
             deliver();
         };
         if (command || !m_crew) {
@@ -1097,19 +1098,39 @@ private:
         }
     }
 
+    // What runs Claude's Kdenlive tools. The extension fetches it for a computer that has none.
+    static QString findNode(const QJsonObject &panel)
+    {
+        const QString known = panel.value(s("server")).toObject().value(s("command")).toString();
+        if (!known.isEmpty()) {
+            return known;
+        }
+        const QString installed = qEnvironmentVariable("ProgramFiles") + s("/nodejs/node.exe");
+        for (const QString &f : {panel.value(s("node")).toString(), installed, QStandardPaths::findExecutable(s("node"))}) {
+            if (!f.isEmpty() && QFileInfo(f).isFile() && QFileInfo(f).isExecutable()) {
+                return f;
+            }
+        }
+        return {};
+    }
+
     bool begin(bool quietly)
     {
         const QJsonObject j = readJson(homeFolder() + s("/panel.json"));
         const QString exe = findClaude(j.value(s("claude")).toString());
-        const QJsonObject server = j.value(s("server")).toObject();
-        if (exe.isEmpty() || server.isEmpty()) {
+        QJsonObject server = j.value(s("server")).toObject();
+        const QString node = findNode(j);
+        if (exe.isEmpty() || server.isEmpty() || node.isEmpty()) {
             if (!quietly) {
-                note(exe.isEmpty() ? s("Claude Code was not found on this computer. The panel uses it to run Claude on your own account. "
-                                       "Install it from claude.com/claude-code, then send your message again.")
-                                   : s("The panel is not set up yet. In Claude Desktop, ask Claude to open Kdenlive once, then send your message again."));
+                note(exe.isEmpty()                      ? s("Claude Code was not found on this computer. The panel uses it to run Claude on your own account. "
+                                                            "Install it from claude.com/claude-code, then send your message again.")
+                         : server.isEmpty()             ? s("The panel is not set up yet. In Claude Desktop, ask Claude to open Kdenlive once, then send your message again.")
+                         : j.contains(s("failed"))      ? s("Claude's Kdenlive tools need Node.js, and it could not be downloaded. Install it from nodejs.org, then send your message again.")
+                                                        : s("Node.js, which runs Claude's Kdenlive tools, is being downloaded. That happens only once. Send your message again in a moment."));
             }
             return false;
         }
+        server.insert(s("command"), node);
         const QJsonObject config{{s("mcpServers"), QJsonObject{{s("kdenlive"), server}}}};
         QStringList args{s("-p"),
                          s("--input-format"), s("stream-json"),
@@ -1199,7 +1220,37 @@ private:
         // What the user wrote since then stays, and is what Claude goes on with.
         m_stopping = true;
         m_claude.ask({{s("subtype"), s("interrupt")}});
+        expect(8000);
         status(s("Stopping…"));
+    }
+
+    // Claude Code confirms a message and a stop at once. If not a word comes back, the connection to
+    // it is broken. Then it is ended, and the next message starts it again in the same chat.
+    void expect(int patience)
+    {
+        QTimer::singleShot(patience, this, [this, signs = m_claude.signs()]() {
+            if (!m_claude.running() || m_claude.signs() != signs) {
+                return;
+            }
+            const bool wanted = m_stopping;
+            const QString words = m_unanswered.isEmpty() ? QString() : m_unanswered.last().text;
+            m_claude.stop();
+            m_ready = false;
+            m_running = false;
+            m_stopping = false;
+            m_outbox.clear();
+            closeAll(false);
+            setBusy(false);
+            if (wanted) {
+                add(new Rule(s("Stopped"), page()));
+                return;
+            }
+            note(s("Claude does not answer any more. Send your message again: that starts it again, and it still knows this chat."), QString(), nullptr, true);
+            if (m_composer->input->toPlainText().isEmpty()) {
+                m_composer->input->setPlainText(words);
+                m_composer->input->moveCursor(QTextCursor::End);
+            }
+        });
     }
 
     // The process has gone. While a message waits for its answer, that needs an explanation.

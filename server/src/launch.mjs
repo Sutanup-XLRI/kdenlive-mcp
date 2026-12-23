@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { HOME, KdenliveError, OWN, connect, instances } from './bridge.mjs';
 import { callingChat } from './chat.mjs';
 import { panelArgs } from './prompts.mjs';
-import { fetchNode, findNode } from './runtime.mjs';
+import { fetchNode, findNode, own as ownNode } from './runtime.mjs';
 
 const WIN = process.platform === 'win32';
 const EXE = WIN ? '.exe' : '';
@@ -159,8 +159,9 @@ async function setPanel(chat) {
     JSON.stringify(
       {
         ...(exists(ran) && /claude(\.exe)?$/i.test(ran) ? { claude: ran } : {}),
-        // Without a Node.js on this computer the panel waits: one is on its way.
-        ...(node ? { server: { type: 'stdio', command: node, args: [serverCopy()], env, alwaysLoad: true } } : {}),
+        // Without a Node.js on this computer one is fetched, and the panel looks for it at `node`.
+        server: { type: 'stdio', command: node || '', args: [serverCopy()], env, alwaysLoad: true },
+        ...(node ? {} : { node: ownNode, ...(noNode ? { failed: noNode } : {}) }),
         configs: desktopConfig(),
         args: panelArgs(),
         ...(chat ? { opened: Math.floor(Date.now() / 1000), ...chat } : { opened, session, brief, folder }),
@@ -169,11 +170,18 @@ async function setPanel(chat) {
       1,
     ),
   );
-  if (!node) {
-    fetching ??= fetchNode().then(() => setPanel(), () => (fetching = null));
+  if (!node && !noNode) {
+    fetching ??= fetchNode().then(
+      () => setPanel(),
+      (e) => {
+        noNode = e.message || String(e);
+        return setPanel();
+      },
+    );
   }
 }
 let fetching = null;
+let noNode = '';
 
 /** After an update of the extension: the shortcut on the desktop then starts the new version too. */
 export async function prepare() {
@@ -281,6 +289,10 @@ export async function open(project, said) {
       if (c.info.modified) throw new KdenliveError('unsaved', 'The project that is open now has unsaved changes. Ask the user whether to save it first (kdenlive {do:"save"}).');
       await c.request('call', { object: 'projectmanager', name: 'openFile', args: [project] }, 60000);
       c.info = await c.send('ping', {}, 25000);
+    }
+    if (fetching) {
+      await Promise.race([fetching, sleep(30000)]);
+      if (noNode) notes.push(`The chat beside Kdenlive needs Node.js, and it could not be downloaded (${noNode}). Ask the user to install it from https://nodejs.org; after that the chat works without another step. Until then you can work in Kdenlive from here.`);
     }
     return { info: c.info, notes };
   } finally {

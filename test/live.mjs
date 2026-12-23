@@ -104,12 +104,26 @@ if (part === 'all' || part === 'edits') {
     await good('edit', as('Titles', { do: 'title', text: 'Harbour', at: 12, length: 3 }), /0:10–0:13/, /what was at 0:04 is now at 0:02/);
     await good('edit', as('Sound', { do: 'volume', clip: 'A2@1', db: [[0, 0], [12, -12]] }), /level=0=0;250=-12/);
     await good('edit', as('Colour', { do: 'effect', clip, id: 'greyscale' }), new RegExp(`greyscale on V1#${clip}:.*greyscale on V1#\\d+:`, 's'));
-    await bad('edit', as('Motion', { do: 'animate', clip, in: 'left' }), /was cut in the meantime\. Its parts: #\d+ V1 .*0:00–0:02.*; #\d+ V1 .*0:02–0:18/);
+    await bad('edit', as('Motion', { do: 'animate', clip, in: 'left' }), /was cut in the meantime\. Its parts: #\d+ 0:00–0:02, #\d+ 0:02–0:18/);
     assert.match(await state(), /A2:\n  #\d+ music\.mp3 0:00–0:20/);
     await good('kdenlive', { do: 'undo', steps: 4 });
     assert.equal(await state(), before);
     await bad('edit', edit('x', { do: 'remove', from: 2, to: 4, keep: 'A1' }), /A1 cannot stay as it is.*unchanged/s);
     await new Promise((r) => setTimeout(r, 300)); // calls right after each other count as written in one go
+  });
+  await check('by ear: pauses, music under a voice, the beat', async () => {
+    const before = await state();
+    const words = [[1, 3], [4.2, 6], [6.3, 9]].map(([a, b]) => `between(t,${a},${b})`).join('+');
+    const talk = make('talk.mp4', ['-f', 'lavfi', '-i', 'color=0xa06020:s=1280x720:r=25:d=10', '-f', 'lavfi', '-i', `aevalsrc=exprs='0.4*sin(1400*t)*(${words})+0.002*(random(0)-0.5)':s=48000:d=10`, ...h264]);
+    const drums = make('drums.wav', ['-f', 'lavfi', '-i', "aevalsrc=exprs='0.6*sin(1100*t)*exp(-20*mod(t,0.5))':s=48000:d=12"]);
+    await good('edit', edit('place', { do: 'place', file: talk, track: 'V1', at: 24 }, { do: 'place', clip: 'music.mp3', track: 'A2', at: 24, in: 5, length: 10 }, { do: 'place', file: drums, track: 'A2', at: 40 }));
+    await good('listen', { from: 24, to: 34 }, /A1: #\d+ talk\.mp4 .*, quiet -\d+ dB\n  pauses: 0:24–0:24\.9\d, 0:27\.1\d–0:28\.1\d, 0:33\.1\d–0:34 \(3, together 2\.\d s\)/, /A2: #\d+ music\.mp3 .*never quiet/);
+    await good('listen', { from: 40, track: 'A2', beats: true }, /beat of drums\.wav: (119\.\d|120\.\d) per minute: .*0:42(\.0[1-4])?, 0:42\.5\d?,/);
+    const r = await good('edit', edit('tighten', { do: 'remove', pauses: 0.5, from: 24, to: 34, keep: 'A2' }, { do: 'duck', track: 'A2', under: 'A1' }), /took out 3 pauses, 2\.\d s together and closed the gap; A2 runs on: 0:24–0:24\.8/, /music\.mp3: 0 dB, and -12 dB while somebody talks: 0:24\.\d+–0:31\.\d+/, /drums\.wav: nobody talks there/);
+    assert.match(await state(), /talk\.mp4 0:24–0:26\.\d+ .*\n.*talk\.mp4 0:26\.\d+–0:31\.\d+ [^]*music\.mp3 0:24–0:34/, r.text);
+    await bad('edit', edit('x', { do: 'remove', pauses: 0.5, to: 20 }), /no pause .*interview one\.mp4 on A1.* is never quiet.*unchanged/s);
+    await good('kdenlive', { do: 'undo', steps: 2 });
+    assert.equal(await state(), before);
   });
   await check('one undo takes back a whole edit, redo brings it back', async () => {
     const before = await state();
@@ -158,6 +172,17 @@ if (part === 'all' || part === 'edits') {
     await good('edit', edit('fx on', { do: 'effect', clip: 'V1@1', id: 'avfilter.gblur', on: true }), /av\.steps=2(?!.*\(off\))/);
     await good('edit', edit('fx gone', { do: 'effect', clip: 'V1@1', id: 'avfilter.gblur', remove: true }), /removed/);
     await good('kdenlive', { do: 'find', text: 'avfilter.gblur' }, /av\.sigma .*keyframes ok/);
+  });
+  await check('colour wheels, and matching the colours of clips', async () => {
+    const before = await state();
+    const shot = (name, more) => make(name, ['-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=4', '-vf', `eq=saturation=0.4${more}`, '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p']);
+    await good('edit', edit('place', { do: 'place', file: shot('good.mp4', ''), track: 'V1', at: 60 }, { do: 'place', file: shot('dark and blue.mp4', ':brightness=-0.15,colorbalance=bm=.2'), track: 'V1', at: 64 }));
+    await good('edit', edit('wheels', { do: 'effect', clip: 'V1@61', id: 'lift_gamma_gain', set: { gain_r: 1.5, gamma_b: 0.9 } }), /gain_r=0=1\.5/, /gamma_b=0=0\.9/);
+    await good('kdenlive', { do: 'undo' });
+    await good('edit', edit('match', { do: 'match', track: 'V1', like: 'V1@61' }), /dark and blue\.mp4 like #\d+: brighter by \d+.*less blue by \d+.*gain 1\./);
+    await bad('edit', edit('x', { do: 'match', clip: 'V2@6', like: 'A2@1' }), /has no picture.*unchanged/s);
+    await good('kdenlive', { do: 'undo', steps: 2 });
+    assert.equal(await state(), before);
   });
   await check('tracks: add, name, hide, mute, lock', async () => {
     await good('edit', edit('track', { do: 'add_track', kind: 'video', name: 'Graphics' }, { do: 'place', clip: 'b-roll.mp4', track: 'Graphics', at: 1, length: 2, only: 'video' }), /added track V3 "Graphics"/);
