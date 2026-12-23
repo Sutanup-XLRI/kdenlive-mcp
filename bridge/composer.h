@@ -488,7 +488,7 @@ public:
         setCursor(Qt::PointingHandCursor);
         setAttribute(Qt::WA_Hover);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        setFixedHeight(about.isEmpty() ? 34 : 46);
+        setFixedHeight(about.isEmpty() ? high() + 16 : 2 * high() + 10);
     }
 
     void ticked(bool on)
@@ -530,14 +530,14 @@ protected:
         paintIcon(p, m_icon, QRectF(9, height() / 2.0 - 9, 18, 18), l.soft);
         const int room = width() - left - (m_end ? 50 : 30);
         p.setPen(l.text);
-        const QRectF line(left, m_about.isEmpty() ? 0 : 5, room, m_about.isEmpty() ? height() : 18);
+        const QRectF line(left, m_about.isEmpty() ? 0 : 4, room, m_about.isEmpty() ? height() : high());
         p.drawText(line, Qt::AlignVCenter, fontMetrics().elidedText(text(), Qt::ElideRight, room));
         if (!m_about.isEmpty()) {
             p.setPen(m_color.isValid() ? m_color : l.faint);
             QFont small = font();
             small.setPointSizeF(small.pointSizeF() * 0.9);
             p.setFont(small);
-            p.drawText(QRectF(left, 23, room, 17), Qt::AlignVCenter, QFontMetrics(small).elidedText(m_about, Qt::ElideRight, room));
+            p.drawText(QRectF(left, 4 + high(), room, high()), Qt::AlignVCenter, QFontMetrics(small).elidedText(m_about, Qt::ElideRight, room));
         }
         if (m_ticked) {
             paintIcon(p, Icon::Tick, QRectF(width() - 26, height() / 2.0 - 8, 16, 16), Look::now().accent, 1.9);
@@ -545,6 +545,8 @@ protected:
     }
 
 private:
+    int high() const { return qMax(18, fontMetrics().height() + 1); } // one line of text
+
     Icon m_icon;
     QString m_about;
     QColor m_color;
