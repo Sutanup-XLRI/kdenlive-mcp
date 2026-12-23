@@ -9,7 +9,7 @@ export const WINDOW = {
   description: `Your pointer can use everything in Kdenlive that the other tools do not cover: audio mixer, effect settings, subtitles, notes, library, scopes, monitors, toolbars, menus, settings, render and every other dialog. The user's mouse stays free.
 {} lists the sections. {section} brings one to the front and lists what is in it, each with a [number]. {find} looks for a word in controls, lists and menu commands.
 do – steps in order: {click: "OK"|12|"Project > Render…"}  {double}  {right}  {set: "Volume", to: value|"entry"|"on"|"off"}  {type: "text", into: field, [enter:true]}  {key: "Ctrl+S"|"Return"}  {drag: what, to: what | by: [px, px]}  {scroll: what, by: 3}  {wait: seconds}
-What to use: its name, its [number], or [x, y] in pixels of the last picture. A dialog or menu that opens is listed by itself. see:true adds a picture of what is in front.
+What to use: its name, its [number], "#5" for a clip on the timeline, or [x, y] in pixels of the last picture. A dialog or menu that opens is listed by itself. see:true adds a picture of what is in front.
 Ask the user before anything that cannot be undone: overwriting or deleting files, closing the project, resetting settings.`,
   inputSchema: {
     type: 'object',
@@ -41,7 +41,7 @@ export function tell(r, a) {
   const out = [];
   if (r.did?.length) out.push(`Done: ${r.did.join('; ')}.`);
   if (r.front) {
-    const what = r.front.menu ? 'A menu is open:' : `${r.front.section ? 'Section' : 'Dialog'} "${r.front.title}"${r.opened ? ' (it was closed; close it again when it is not needed any more: close:true)' : ''}`;
+    const what = r.front.menu ? 'A menu is open:' : `${r.front.section ? 'Section' : 'Dialog'}${r.front.title ? ` "${r.front.title}"` : ''}${r.opened ? ' (it was closed; close it again when it is not needed any more: close:true)' : ''}`;
     out.push(what, ...(r.front.controls.length ? r.front.controls.map(line) : ['  (nothing in it now; some sections fill when a clip is selected)']));
   }
   if (r.controls) {

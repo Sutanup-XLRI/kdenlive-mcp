@@ -279,7 +279,7 @@ async function kdenliveTool(a, me) {
           if (a.do === 'undo') {
             const top = u.recent[0];
             if (!top) break;
-            if (!a.any && !/^Claude\b/.test(top)) {
+            if (!a.any && !/^Claude\b/.test(top) && byHand.get(u.index - 1) !== top) {
               if (done.length) break;
               refuse(`The latest step is the user's own ("${top}"), so nothing was undone. Ask them; any:true undoes it too.`);
             }
@@ -313,11 +313,21 @@ async function kdenliveTool(a, me) {
   }, { changes: ['save', 'undo', 'redo', 'import'].includes(a.do) });
 }
 
+// What Claude did by hand gets Kdenlive's own names in the undo history, so keep in mind which it was.
+const byHand = new Map();
+
 async function windowTool(a, me) {
   return withKdenlive(async (c) => {
     await crew.calm();
-    if (a.do?.length && !c.info.dialog && projectName(c) !== 'Untitled') await safely(c);
-    return useWindow(a, me);
+    const history = () => (a.do?.length ? c.request('undo_state').catch(() => null) : null);
+    if (a.do?.length && !c.info.dialog) await safely(c);
+    const before = await history();
+    try {
+      return await useWindow(a, me);
+    } finally {
+      const after = await history();
+      for (let i = before?.index ?? Infinity; i < (after?.index ?? 0); i++) byHand.set(i, after.recent[after.index - 1 - i]);
+    }
   });
 }
 

@@ -18,6 +18,7 @@
 #include <QDialog>
 #include <QDockWidget>
 #include <QDoubleSpinBox>
+#include <QDropEvent>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHeaderView>
@@ -25,6 +26,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPersistentModelIndex>
 #include <QPlainTextEdit>
@@ -38,6 +40,8 @@
 #include <QTreeView>
 #include <QWheelEvent>
 
+#include <memory>
+
 class Hands : public QObject
 {
 public:
@@ -47,8 +51,33 @@ public:
     {
         crew->hands = [this](QLocalSocket *from, const QString &who, const QJsonObject &ask) {
             m_jobs << Job{from, who, ask};
-            begin();
+            // Not from here: a step may open a dialog and wait in it, and until this returns
+            // nothing more is read from the connection.
+            QTimer::singleShot(0, this, [this]() { begin(); });
         };
+    }
+
+protected:
+    // The user may be typing meanwhile, in the chat or anywhere else. Their keys go on going there.
+    bool eventFilter(QObject *o, QEvent *e) override
+    {
+        switch (e->type()) {
+        case QEvent::ShortcutOverride:
+        case QEvent::KeyPress:
+        case QEvent::KeyRelease:
+        case QEvent::InputMethod:
+            if (e->spontaneous() && o->isWidgetType() && m_typing && o == QApplication::focusWidget() && o != m_typing && !QApplication::activeModalWidget() && !popup()) {
+                const std::unique_ptr<QEvent> same(e->clone());
+                same->setAccepted(e->isAccepted());
+                QApplication::sendEvent(m_typing, same.get());
+                e->setAccepted(same->isAccepted());
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+        return false;
     }
 
 private:
@@ -64,6 +93,7 @@ private:
         QString value;
         QString about;
         QPoint spot{-1, -1}; // the place itself, where it was asked for by place
+        int clip{-1};        // on the timeline
         bool usable{true};
     };
     struct Job
@@ -79,7 +109,9 @@ private:
     QJsonArray m_did;
     QPointer<QWidget> m_section;
     bool m_opened{false}; // it was closed before
+    QPointer<QWidget> m_typing; // where the keyboard was, and goes back to
     QWidget *m_before{nullptr}; // the dialog or menu that was open when this began; only to compare
+    QList<QWidget *> m_were;    // and the other windows
     int m_waited{0};
 
     QHash<int, Control> m_known; // what has been listed, by its number
@@ -261,6 +293,9 @@ private:
         if (t.isEmpty()) {
             t = clean(w->accessibleName());
         }
+        if (t.isEmpty()) {
+            t = clean(w->property("placeholderText").toString());
+        }
         if (t.isEmpty() && !w->objectName().startsWith(QLatin1String("qt_"))) {
             t = words(w->objectName());
         }
@@ -367,11 +402,13 @@ private:
             return;
         }
         if (isA(w, "QTextEdit") || isA(w, "QPlainTextEdit")) {
-            c.kind = s("text");
-            c.name = nameOf(w);
-            c.value = elideText(textOf(w), 400);
-            c.usable = c.usable && !w->property("readOnly").toBool();
-            all << c;
+            const bool only = w->property("readOnly").toBool();
+            c.kind = only ? s("words") : s("text");
+            c.name = only ? elideText(textOf(w), 400) : nameOf(w);
+            c.value = only ? QString() : elideText(textOf(w), 400);
+            if (!c.name.isEmpty() || !only) {
+                all << c;
+            }
             return;
         }
         if (auto *t = qobject_cast<QTabBar *>(w)) {
@@ -395,9 +432,9 @@ private:
             rows(v, all);
             return;
         }
-        if (isA(w, "QQuickWidget")) {
+        if (isA(w, "QQuickWidget") || isA(w, "QGraphicsView")) {
             c.kind = s("picture");
-            c.name = sectionOf(w);
+            c.name = nameOf(w).isEmpty() || isA(w, "QQuickWidget") ? sectionOf(w) : nameOf(w);
             c.value = byPlace(w);
             all << c;
             return;
@@ -537,22 +574,45 @@ private:
         }
     }
 
+    // Which part of which kind of thing this is: the third button of a mixer strip, for example.
+    static QString place(const QWidget *w)
+    {
+        const QWidget *home = w->parentWidget();
+        while (home && ownClass(home).isEmpty()) {
+            home = home->isWindow() ? nullptr : home->parentWidget();
+        }
+        if (!home) {
+            return {};
+        }
+        QString inner = w->objectName();
+        if (inner.isEmpty() || inner.startsWith(QLatin1String("qt_"))) {
+            int n = 0;
+            const auto all = home->findChildren<QWidget *>();
+            for (const QWidget *x : all) {
+                if (x == w) {
+                    break;
+                }
+                n += x->metaObject() == w->metaObject();
+            }
+            inner = QString::number(n);
+        }
+        return s("%1/%2/%3").arg(ownClass(home), QString::fromLatin1(w->metaObject()->className()), inner);
+    }
+
     // Where several are alike, the heading of the part each is in tells them apart: "A2: Mute".
     static void distinguish(QList<Control> &all)
     {
         QList<int> done;
-        for (int round = 0; round < 2; ++round) { // the same words, then the same part of a form with other words
+        for (int round = 0; round < 2; ++round) { // the same words, then the same place with other words
             QHash<QString, QList<int>> alike;
             for (int i = 0; i < all.size(); ++i) {
                 const Control &c = all[i];
-                if (!c.widget || c.kind == s("words") || c.kind == s("row") || c.entry || c.tab >= 0 || done.contains(i)) {
+                if (!c.widget || c.kind == s("words") || c.kind == s("row") || c.entry || c.tab >= 0) {
                     continue;
                 }
-                const QString inner = c.widget->objectName();
-                if (round == 0) {
-                    alike[c.kind + QLatin1Char('/') + c.name.toLower()] << i;
-                } else if (!inner.isEmpty() && !inner.startsWith(QLatin1String("qt_"))) {
-                    alike[c.kind + QLatin1Char('/') + inner] << i;
+                const QString key = round == 0 ? c.name.toLower() : place(c.widget);
+                if (!key.isEmpty()) {
+                    alike[c.kind + QLatin1Char('/') + key] << i;
                 }
             }
             for (const QList<int> &group : std::as_const(alike)) {
@@ -561,6 +621,9 @@ private:
                 }
                 QHash<int, QString> heads;
                 for (int i : group) {
+                    if (done.contains(i)) {
+                        continue;
+                    }
                     QWidget *at = all[i].widget;
                     while (at->parentWidget() && !at->isWindow()) {
                         QWidget *up = at->parentWidget();
@@ -868,12 +931,25 @@ private:
             *c = Control();
             c->widget = w;
             c->kind = s("place");
-            c->name = nameOf(w).isEmpty() ? s("this place") : nameOf(w);
+            c->name = sectionOf(w).isEmpty() ? s("the window") : sectionOf(w);
+            c->value = s("[%1, %2]").arg(at.at(0).toInt()).arg(at.at(1).toInt());
             c->spot = w->mapFrom(top, p);
             return true;
         }
         const QString t = v.isDouble() ? QString::number(v.toInt()) : v.toString().trimmed();
-        static const QRegularExpression ref(s("^[\\[#]?(\\d+)\\]?$"));
+        static const QRegularExpression clip(s("^#(\\d+)$"));
+        if (const auto m = clip.match(t); m.hasMatch()) {
+            *c = Control();
+            c->clip = m.captured(1).toInt();
+            c->widget = m_crew->clip(c->clip, &c->spot);
+            c->kind = s("clip");
+            c->name = t;
+            if (!c->widget) {
+                *error = s("There is no clip %1 on the timeline that is open.").arg(t);
+            }
+            return c->widget;
+        }
+        static const QRegularExpression ref(s("^\\[?(\\d+)\\]?$"));
         if (const auto m = ref.match(t); m.hasMatch() && m_known.contains(m.captured(1).toInt())) {
             *c = m_known.value(m.captured(1).toInt());
             if (!c->widget || !c->widget->isVisible() || (c->kind == s("row") && !c->row.isValid()) || (c->kind == s("menu entry") && !c->entry)) {
@@ -905,6 +981,9 @@ private:
                 inLists(w, t, hits, 6);
             }
         }
+        if (hits.isEmpty()) { // "text", where there is only one
+            std::copy_if(all.cbegin(), all.cend(), std::back_inserter(hits), [&t](const Control &x) { return same(x.kind, t); });
+        }
         if (hits.size() > 1) {
             QList<Control> fit;
             std::copy_if(hits.cbegin(), hits.cend(), std::back_inserter(fit), [&verb](const Control &x) { return suits(verb, x.kind); });
@@ -915,6 +994,16 @@ private:
         }
         if (hits.isEmpty()) {
             *error = s("There is nothing called \"%1\" %2.").arg(t, in.size() == 1 && !qobject_cast<QMainWindow *>(in.first()) ? s("in \"%1\"").arg(clean(in.first()->windowTitle())) : s("in the window"));
+            QStringList near;
+            const auto parts = bare(t.section(QLatin1Char('>'), -1)).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            for (int i = int(parts.size()) - 1; i >= 0 && near.isEmpty(); --i) {
+                if (parts[i].size() > 3) {
+                    command(parts[i], false, &near);
+                }
+            }
+            if (!near.isEmpty()) {
+                *error += s(" Menu commands that come close: %1.").arg(near.mid(0, 6).join(s("; ")));
+            }
             return false;
         }
         if (hits.size() > 1) {
@@ -981,6 +1070,12 @@ private:
                 mouse(w, QEvent::MouseButtonRelease, at, b, Qt::NoButton);
             }
         };
+        for (QWidget *f = w; f && b == Qt::LeftButton; f = f->isWindow() ? nullptr : f->parentWidget()) {
+            if (f->isEnabled() && (f->focusPolicy() & Qt::ClickFocus) == Qt::ClickFocus) {
+                f->setFocus(Qt::MouseFocusReason);
+                break;
+            }
+        }
         mouse(w, QEvent::MouseMove, at, Qt::NoButton, Qt::NoButton);
         once(QEvent::MouseButtonPress);
         if (twice) {
@@ -993,14 +1088,21 @@ private:
     }
 
     // The widget that takes the click, and where in it.
-    static QWidget *surface(const Control &c, QPoint *at)
+    QWidget *surface(const Control &c, QPoint *at) const
     {
         QWidget *w = c.widget;
+        if (c.clip >= 0) {
+            m_crew->clip(c.clip, at);
+            return w;
+        }
         if (auto *v = qobject_cast<QAbstractItemView *>(w); v && c.row.isValid()) {
             if (auto *tree = qobject_cast<QTreeView *>(v)) {
+                const bool slow = tree->isAnimated();
+                tree->setAnimated(false); // or the row is not yet where it says it is
                 for (QModelIndex up = QModelIndex(c.row).parent(); up.isValid() && up != v->rootIndex(); up = up.parent()) {
                     tree->expand(up);
                 }
+                tree->setAnimated(slow);
             }
             v->scrollTo(c.row);
             const QRect r = v->visualRect(c.row).intersected(v->viewport()->rect());
@@ -1046,6 +1148,10 @@ private:
         }
         if (auto *e = qobject_cast<QLineEdit *>(w)) {
             return clean(e->text(), 200);
+        }
+        if (auto *v = qobject_cast<QAbstractItemView *>(w); v && c.row.isValid() && v->selectionModel()) {
+            const QVariant tick = c.row.data(Qt::CheckStateRole);
+            return tick.isValid() ? onOff(tick.toInt() == Qt::Checked) : v->selectionModel()->isSelected(c.row) ? s("selected") : QString();
         }
         return isA(w, "QTextEdit") || isA(w, "QPlainTextEdit") ? elideText(textOf(w), 200) : QString();
     }
@@ -1109,14 +1215,12 @@ private:
             return {};
         }
         if (auto *b = qobject_cast<QAbstractSpinBox *>(w)) {
-            b->setFocus();
             b->selectAll();
             keys(b, text);
             stroke(b, Qt::Key_Return);
             return {};
         }
         if (auto *e = qobject_cast<QLineEdit *>(w)) {
-            e->setFocus();
             e->selectAll();
             if (text.isEmpty()) {
                 e->del();
@@ -1127,13 +1231,11 @@ private:
             return {};
         }
         if (auto *p = qobject_cast<QPlainTextEdit *>(w)) {
-            p->setFocus();
             p->selectAll();
             p->insertPlainText(text);
             return {};
         }
         if (auto *t = qobject_cast<QTextEdit *>(w)) {
-            t->setFocus();
             t->selectAll();
             t->insertPlainText(text);
             return {};
@@ -1166,6 +1268,28 @@ private:
         }
     }
 
+    // Every command with these keys, wherever Kdenlive keeps it.
+    static QList<QAction *> bound(const QKeySequence &keys)
+    {
+        QList<QAction *> hits;
+        const auto take = [&](const QList<QAction *> &all) {
+            for (QAction *a : all) {
+                if (a->shortcuts().contains(keys) && !hits.contains(a)) {
+                    hits << a;
+                }
+            }
+        };
+        if (QMainWindow *w = mainWindow()) {
+            take(w->findChildren<QAction *>());
+            const auto widgets = w->findChildren<QWidget *>();
+            for (QWidget *x : widgets) {
+                take(x->actions());
+            }
+            take(w->actions());
+        }
+        return hits;
+    }
+
     // A shortcut does what Kdenlive has it for; any other key goes to what has the focus.
     static QString shortcut(const QString &keysText)
     {
@@ -1173,17 +1297,18 @@ private:
         if (keys.isEmpty() || keys[0].key() == Qt::Key_unknown) {
             return s("\"%1\" is not a key. Write it like Ctrl+Shift+E, Space or F2.").arg(keysText);
         }
+        const QList<QAction *> commands = bound(keys);
+        if (std::any_of(commands.cbegin(), commands.cend(), [](const QAction *a) { return leaves(a); })) {
+            return s("Closing Kdenlive is for the user to do.");
+        }
         QWidget *front = popup() ? popup() : QApplication::activeModalWidget();
         QWidget *focus = QApplication::focusWidget();
         const bool typing = focus && !ours(focus) && (qobject_cast<QLineEdit *>(focus) || qobject_cast<QAbstractSpinBox *>(focus) || isA(focus, "QTextEdit") || isA(focus, "QPlainTextEdit"));
         if (!front && (!typing || keys[0].keyboardModifiers() & (Qt::ControlModifier | Qt::AltModifier))) {
-            if (QMainWindow *w = mainWindow()) {
-                const auto all = w->findChildren<QAction *>();
-                for (QAction *a : all) {
-                    if (a->isEnabled() && a->shortcuts().contains(keys) && !leaves(a)) {
-                        a->trigger();
-                        return {};
-                    }
+            for (QAction *a : commands) {
+                if (a->isEnabled()) {
+                    a->trigger();
+                    return {};
                 }
             }
         }
@@ -1212,6 +1337,9 @@ private:
         m_waited = 0;
         QWidget *open = popup() ? popup() : QApplication::activeModalWidget();
         m_before = open;
+        m_were = windows();
+        m_typing = QApplication::focusWidget();
+        qApp->installEventFilter(this);
         const QJsonObject ask = m_jobs.first().ask;
         const QString section = ask.value(s("section")).toString();
         if (!section.isEmpty()) {
@@ -1286,7 +1414,7 @@ private:
                 }
                 Control c;
                 c.widget = f;
-                c.name = nameOf(f);
+                c.name = nameOf(f).isEmpty() ? s("the open field") : nameOf(f);
                 m_known.insert(++m_last, c);
                 what = m_last;
             }
@@ -1305,15 +1433,17 @@ private:
         }
         QPoint at;
         QPointer<QWidget> w = surface(c, &at);
-        const QString kind = c.kind == s("place") ? QString() : c.kind + QLatin1Char(' ');
-        const QString name = c.kind == s("place") ? c.name : s("\"%1\"").arg(c.name);
+        const QString kind = c.kind == s("place") || c.kind.isEmpty() ? QString() : c.kind + QLatin1Char(' ');
+        const QString name = c.kind == s("place") ? s("%1 in \"%2\"").arg(c.value, c.name) : s("\"%1\"").arg(c.name);
         const QString say = (verb == s("set") ? s("setting ") : verb == s("type") ? s("typing in ") : verb == s("drag") ? s("dragging ") : verb == s("scroll") ? s("scrolling ") : QString()) + c.name;
         m_crew->touch(who(), w, at, say);
-        later(FLIGHT, [this, o, verb, c, w, at, kind, name, next, n]() {
-            if (!w || !w->isVisible()) {
+        later(FLIGHT, [this, o, verb, c, w, at, kind, name, say, next]() mutable {
+            if (!w || !w->isVisible() || (c.kind == s("row") && !c.row.isValid())) {
                 end(s("%1 went away before it could be used.").arg(name));
                 return;
             }
+            surface(c, &at); // things may have moved in the meantime
+            m_crew->touch(who(), w, at, say, 60);
             m_crew->press(who());
             if (verb == s("drag")) {
                 drag(o, w, at, name, next);
@@ -1420,21 +1550,38 @@ private:
     void drag(const QJsonObject &o, const QPointer<QWidget> &w, const QPoint &from, const QString &name, const std::function<void()> &next)
     {
         QPoint to = from;
-        const QJsonValue where = o.value(s("to"));
+        QPointer<QWidget> there = w;
         if (o.contains(s("by"))) {
             const QJsonArray by = o.value(s("by")).toArray();
             to += QPoint(by.at(0).toInt(), by.at(1).toInt());
         } else {
             Control c;
             QString error;
-            if (!target(where, &c, &error)) {
+            if (!target(o.value(s("to")), &c, &error)) {
                 end(error);
                 return;
             }
-            QPoint at;
-            QWidget *there = surface(c, &at);
-            to = w->mapFromGlobal(there->mapToGlobal(at));
+            there = surface(c, &to);
         }
+        // From a list, such as the bin or the effects, it is the thing in the row that is taken along.
+        auto *list = qobject_cast<QAbstractItemView *>(w->parentWidget());
+        if (list && list->viewport() == w && list->dragEnabled()) {
+            const QModelIndex row = list->indexAt(from);
+            QMimeData *thing = row.isValid() ? list->model()->mimeData({row}) : nullptr;
+            if (!thing) {
+                end(s("There is nothing there that can be dragged."));
+                return;
+            }
+            thing->setParent(this);
+            m_crew->touch(who(), there, to, s("bringing %1").arg(rowText(row)));
+            later(FLIGHT + 60, [this, there, to, thing, name, next]() { drop(there, to, thing, 0, name, next); });
+            return;
+        }
+        to = w->mapFromGlobal(there->mapToGlobal(to));
+        // While the hand of a helper pulls, nothing may start a drag of the system: that waits for
+        // the user's own mouse.
+        m_threshold = QApplication::startDragDistance();
+        QApplication::setStartDragDistance(1000000);
         mouse(w, QEvent::MouseMove, from, Qt::NoButton, Qt::NoButton);
         mouse(w, QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton);
         pull(w, from, to, 1, name, next);
@@ -1445,6 +1592,7 @@ private:
         constexpr int STEPS = 14;
         later(16, [this, w, from, to, n, name, next]() {
             if (!w) {
+                QApplication::setStartDragDistance(m_threshold);
                 end(s("%1 went away while it was being dragged.").arg(name));
                 return;
             }
@@ -1458,7 +1606,42 @@ private:
             m_did << s("dragged %1").arg(name);
             later(SETTLE, next);
             mouse(w, QEvent::MouseButtonRelease, at, Qt::LeftButton, Qt::NoButton);
+            QApplication::setStartDragDistance(m_threshold);
         });
+    }
+    int m_threshold{10};
+
+    // Over the place, a few small moves as a hand makes them, and let go.
+    void drop(const QPointer<QWidget> &w, const QPoint &at, QMimeData *thing, int n, const QString &name, const std::function<void()> &next)
+    {
+        constexpr Qt::DropActions all = Qt::CopyAction | Qt::MoveAction | Qt::LinkAction;
+        constexpr int MOVES = 5;
+        if (!w) {
+            thing->deleteLater();
+            end(s("The place to drop %1 went away.").arg(name));
+            return;
+        }
+        if (n == 0) {
+            QDragEnterEvent e(at - QPoint(MOVES, 0), all, thing, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(w, &e);
+            if (!e.isAccepted()) {
+                thing->deleteLater();
+                end(s("%1 cannot be dropped there.").arg(name));
+                return;
+            }
+        } else if (n <= MOVES) {
+            QDragMoveEvent e(at - QPoint(MOVES - n, 0), all, thing, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(w, &e);
+        } else {
+            m_crew->press(who());
+            m_did << s("dragged %1").arg(name);
+            later(SETTLE, next);
+            QDropEvent e(QPointF(at), all, thing, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(w, &e);
+            thing->deleteLater();
+            return;
+        }
+        later(30, [this, w, at, thing, n, name, next]() { drop(w, at, thing, n + 1, name, next); });
     }
 
     // ---------------------------------------------------------------- the answer
@@ -1512,6 +1695,14 @@ private:
             o.insert(s("did"), m_did);
         }
         QWidget *open = popup() ? popup() : QApplication::activeModalWidget();
+        if (!open) { // not every dialog has to be answered first
+            const auto are = windows();
+            for (QWidget *w : are) {
+                if (!m_were.contains(w) && !qobject_cast<QMainWindow *>(w) && w != m_section) {
+                    open = w;
+                }
+            }
+        }
         if (!find.isEmpty()) {
             QJsonArray hits;
             const QList<QWidget *> in = scope();
@@ -1625,6 +1816,10 @@ private:
         const Job j = m_jobs.isEmpty() ? Job() : m_jobs.takeFirst();
         m_busy = false;
         ++m_turn;
+        qApp->removeEventFilter(this);
+        if (m_typing && m_typing->isVisible() && m_typing != QApplication::focusWidget() && !popup() && !QApplication::activeModalWidget()) {
+            m_typing->setFocus();
+        }
         if (j.from) {
             o.insert(s("reply"), j.ask.value(s("id")).toInt());
             j.from->write(QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n');

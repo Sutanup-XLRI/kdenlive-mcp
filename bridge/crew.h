@@ -853,6 +853,22 @@ public:
         send(p, to, longest);
     }
 
+    // The middle of the part of a clip that can be seen. Brings it into view first if it is not.
+    QWidget *clip(int id, QPoint *at)
+    {
+        Where w;
+        w.clips << id;
+        const QRectF seen = m_scene.rect(w).intersected(m_scene.lanes());
+        if (m_scene.reveal(w)) {
+            wake();
+        }
+        if (m_scene.rect(w).isEmpty()) {
+            return nullptr;
+        }
+        *at = (seen.isEmpty() ? m_scene.lanes() : seen).center().toPoint();
+        return m_scene.timeline();
+    }
+
     void press(const QString &who)
     {
         if (Pointer *p = find(who)) {
