@@ -26,11 +26,13 @@ const FONT = {
 const OUT = 'cubic-bezier(.16,1,.3,1)'; // quick, then settles
 const IN = 'cubic-bezier(.7,0,.84,0)';
 
-// What a style is given: the words, the length `d` in seconds and `px` for sizes.
+// What a style is given: the words, the length `d` in seconds and `px` for sizes. The letters of a
+// `bare` one stand on the picture itself.
 const STYLES = {
   cinematic: {
     about: 'film title: wide thin letters come out of a blur, a line opens under them; sub below',
     font: FONT.plain,
+    bare: true,
     draw: ({ lines, sub, px, d, wide }) => {
       const i = Math.min(1.4, d * 0.35);
       return {
@@ -71,13 +73,14 @@ const STYLES = {
   rise: {
     about: 'headline: words rise one after the other from behind an edge; sub below',
     font: FONT.plain,
+    bare: true,
     draw: ({ lines, sub, px, d, side }) => {
       let n = 0;
       const step = Math.min(0.09, (d * 0.3) / Math.max(1, words(lines.join(' ')).length));
       const up = (w, cls = '') => `<span class="m"><span class="${cls}" style="animation:up .8s ${OUT} ${r2(n * step)}s both,away .4s ${IN} ${r2(d - 0.55 + Math.min(0.15, n++ * 0.02))}s forwards">${esc(w)}</span></span>`;
       return {
-        css: `.t{font-weight:750;font-size:${px(136)};line-height:1.12;letter-spacing:-.02em;text-align:${side};text-wrap:balance}.t>div{white-space:nowrap}
-.s{font-size:${px(44)};font-weight:400;opacity:.85;margin-top:${px(22)};text-align:${side}}.m{display:inline-block;overflow:hidden;vertical-align:top;padding:0 .05em .14em;margin:0 -.05em -.14em}.m>span{display:inline-block}
+        css: `.t{font-weight:750;font-size:${px(136)};line-height:1.12;letter-spacing:-.02em;text-align:${side};text-wrap:balance;filter:var(--drop)}.t>div{white-space:nowrap}
+.s{font-size:${px(44)};font-weight:400;opacity:.85;margin-top:${px(22)};text-align:${side}}.m{display:inline-block;overflow:hidden;vertical-align:top;padding:0 .05em .14em;margin:0 -.05em -.14em;text-shadow:none}.m>span{display:inline-block}
 @keyframes up{from{transform:translateY(112%) rotate(4deg)}to{transform:none}}@keyframes away{to{transform:translateY(-112%)}}`,
         html: `<div data-fit=".86" class="t">${lines.map((l) => `<div>${words(l).map((w) => up(w)).join(' ')}</div>`).join('')}${sub ? `<div class="s">${words(sub).map((w) => up(w)).join(' ')}</div>` : ''}</div>`,
       };
@@ -122,6 +125,7 @@ const STYLES = {
   typewriter: {
     about: 'text typed letter by letter with a cursor',
     font: FONT.type,
+    bare: true,
     draw: ({ lines, px, d, side }) => {
       const all = lines.map(letters);
       const count = all.flat().length;
@@ -139,13 +143,14 @@ const STYLES = {
   glitch: {
     about: 'title that breaks up in coloured slices when it comes, goes and once in between',
     font: FONT.tall,
+    bare: true,
     draw: ({ lines, sub, px, d }) => {
       const t = esc(lines.join(' '));
       const bursts = [0, r2(d * 0.55), r2(d - 0.4)];
       const slice = (dir, n) => bursts.map((b, k) => `${k % 2 ? 'cutB' : 'cutA'} .4s steps(1) ${r2(b + n * 0.03)}s`).join(',') + `,off${dir} .2s steps(3) ${r2(d * 0.55)}s 2`;
       return {
         css: `.t{position:relative;font-weight:800;font-size:${px(190)};line-height:1.05;text-transform:uppercase;letter-spacing:.01em;white-space:nowrap;animation:come .36s steps(4) both,gone .3s steps(3) ${r2(d - 0.3)}s forwards}
-.t::before,.t::after{content:attr(data-t);position:absolute;inset:0;opacity:0;mix-blend-mode:screen}.t::before{color:#ff2255;animation:${slice('L', 0)}}.t::after{color:#22e0ff;animation:${slice('R', 1)}}
+.t::before,.t::after{content:attr(data-t);position:absolute;inset:0;opacity:0;mix-blend-mode:screen;text-shadow:none}.t::before{color:#ff2255;animation:${slice('L', 0)}}.t::after{color:#22e0ff;animation:${slice('R', 1)}}
 .s{font-size:${px(40)};letter-spacing:.3em;margin-right:-.3em;text-transform:uppercase;text-align:center;margin-top:${px(20)};animation:come .3s steps(3) .35s both,gone .3s steps(3) ${r2(d - 0.35)}s forwards}
 @keyframes come{0%{opacity:0;transform:translateX(${px(-60)}) skewX(20deg)}30%{opacity:1;transform:translateX(${px(34)}) skewX(-12deg)}60%{opacity:.4;transform:translateX(${px(-12)})}100%{opacity:1;transform:none}}@keyframes gone{0%{opacity:1}40%{opacity:.5;transform:translateX(${px(40)}) skewX(-16deg)}100%{opacity:0;transform:translateX(${px(-80)})}}
 @keyframes cutA{0%{opacity:.9;clip-path:inset(8% 0 72% 0);transform:translate(${px(-22)},0)}20%{clip-path:inset(62% 0 12% 0);transform:translate(${px(18)},0)}40%{clip-path:inset(34% 0 44% 0);transform:translate(${px(-30)},0)}60%{clip-path:inset(80% 0 4% 0);transform:translate(${px(14)},0)}80%{opacity:.9;clip-path:inset(0 0 0 0);transform:translate(${px(-6)},0)}100%{opacity:0}}
@@ -170,6 +175,7 @@ const STYLES = {
   counter: {
     about: 'a number counting up to text ("₹12,500", "98%"); sub is what it counts',
     font: FONT.plain,
+    bare: true,
     draw: ({ lines, sub, px, d }) => {
       const t = lines.join(' ');
       const m = /-?[\d][\d.,\s]*\d|\d/.exec(t) || refuse('counter needs a number in text, such as "12,500" or "98%".');
@@ -195,6 +201,7 @@ const STYLES = {
   list: {
     about: 'heading (text) and up to 7 items that come in one by one',
     font: FONT.plain,
+    bare: true,
     place: 'left',
     draw: ({ lines, sub, items, px, d }) => {
       if (!items.length) refuse('list needs items: ["…", "…"].');
@@ -210,6 +217,7 @@ const STYLES = {
   quote: {
     about: 'a quotation in book letters, word by word; sub is who said it',
     font: FONT.book,
+    bare: true,
     draw: ({ lines, sub, px, d }) => {
       const all = words(lines.join(' '));
       const step = Math.min(0.12, (d * 0.45) / all.length);
@@ -247,6 +255,7 @@ const STYLES = {
   bars: {
     about: 'bar chart from items such as "Kolkata: 82%"; text is the heading',
     font: FONT.plain,
+    bare: true,
     draw: ({ lines, sub, items, px, d }) => {
       const rows = items.slice(0, 7).map((x) => {
         const m = /^(.*?)\s*[:=]\s*(\D*?)(-?[\d][\d.,]*)(.*)$/.exec(x) || refuse(`bars needs items such as "Kolkata: 82%", not "${x}".`);
@@ -302,6 +311,22 @@ export function lengthOf(a) {
 
 const colour = (c, other) => (c && /^[\w#(),.%\s/-]{2,60}$/.test(c) ? c : other);
 
+function isDark(c) {
+  const hex = /^#([\da-f]{3,8})$/i.exec(c.trim())?.[1];
+  let parts = /^(black|dark|navy|maroon)/i.test(c) ? [0, 0, 0] : [255, 255, 255];
+  if (hex) parts = (hex.length < 6 ? [...hex].map((x) => x + x) : hex.match(/../g)).map((x) => parseInt(x, 16));
+  else if (/^rgb/i.test(c)) parts = (c.match(/[\d.]+/g) || []).map(Number);
+  const [r, g, b] = parts;
+  return 0.3 * r + 0.59 * g + 0.11 * b < 90;
+}
+
+// A soft shade behind the letters, dark under light ones and light under dark ones, so that they can
+// be read on a bright sky as well as at night.
+function shade(c, px) {
+  const k = isDark(c) ? '255,255,255' : '0,0,0';
+  return `;text-shadow:0 0 ${px(3)} rgba(${k},.5),0 0 ${px(14)} rgba(${k},.5),0 ${px(2)} ${px(48)} rgba(${k},.6);--drop:drop-shadow(0 ${px(1)} ${px(13)} rgba(${k},.65))`;
+}
+
 /** The page for a style, drawn for a frame of W x H pixels and `d` seconds. */
 export function styled(a, W, H, d) {
   const s = STYLES[a.style] || refuse(`There is no style "${a.style}". Styles: ${STYLE_NAMES.join(', ')}.`);
@@ -317,11 +342,13 @@ export function styled(a, W, H, d) {
   const p = s.draw({ a, lines, sub: a.sub, items, px, u, W, H, d: Math.max(0.5, d), side, wide: (v) => (plain ? '0em' : v) });
   const font = a.font ? `"${String(a.font).replace(/["\\<>;{}]/g, '')}",${s.font}` : s.font;
   const back = colour(a.background) || s.background || 'transparent';
+  const c = colour(a.color, '#fff');
+  const lit = s.bare && back === 'transparent' ? shade(c, px) : '';
   // Black under a gradient that lets nothing through says that the whole frame is covered.
   const under = /gradient/.test(back) && !/transparent|rgba|hsla|\/|#(?:[\da-f]{4}|[\da-f]{8})\b/i.test(back) ? ';background-color:#000' : '';
   return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(a.style)}</title><style>
 *{box-sizing:border-box}html,body{margin:0;width:${W}px;height:${H}px;overflow:hidden}
-body{background:${back}${under};--c:${colour(a.color, '#fff')};--a:${colour(a.accent, '#ffc83d')};color:var(--c);font-family:${font};-webkit-font-smoothing:antialiased;text-rendering:geometricPrecision}
+body{background:${back}${under};--c:${c};--a:${colour(a.accent, '#ffc83d')};color:var(--c)${lit};font-family:${font};-webkit-font-smoothing:antialiased;text-rendering:geometricPrecision}
 .stage{position:absolute;inset:0;padding:${r2(H * 0.09)}px ${r2(W * 0.06)}px;display:flex;align-items:${upright};justify-content:${side === 'left' ? 'flex-start' : side === 'right' ? 'flex-end' : 'center'}}
 @keyframes fade{to{opacity:0}}
 ${p.css}

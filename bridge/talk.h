@@ -123,6 +123,7 @@ private:
         setPalette(p);
         document()->setDefaultFont(font());
         document()->setMarkdown(m_text, QTextDocument::MarkdownDialectGitHub);
+        document()->setIndentWidth(fontMetrics().height() * 1.4); // lists do not need more of a narrow panel
         dress();
         fit();
         m_rendering = false;

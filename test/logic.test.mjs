@@ -140,6 +140,16 @@ test('numbers count up in the way they are written', () => {
   assert.deepEqual(js('1974'), ['0', 'false', '1974']);
 });
 
+test('letters on the picture itself get a shade that sets them off', () => {
+  const shade = (o) => /text-shadow:0 0 3px rgba\((\d+)/.exec(styled({ style: 'cinematic', text: 'a', ...o }, 1920, 1080, 4))?.[1];
+  assert.equal(shade({}), '0');
+  assert.equal(shade({ color: '#ffd23f' }), '0');
+  assert.equal(shade({ color: 'rgb(20, 20, 30)' }), '255');
+  assert.equal(shade({ color: '#111' }), '255');
+  assert.equal(shade({ background: '#000' }), undefined);
+  assert.equal(shade({ style: 'lower-third' }), undefined);
+});
+
 test('only a background that covers everything counts as solid', () => {
   const solid = (background) => /background-color:#000/.test(styled({ style: 'rise', text: 'a', background }, 1920, 1080, 4));
   assert.equal(solid('linear-gradient(#123, #456789)'), true);
