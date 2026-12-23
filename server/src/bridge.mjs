@@ -123,15 +123,17 @@ export class Connection {
     return new KdenliveError('timeout', 'Kdenlive did not answer in time. It may be busy loading or rendering; try again in a moment.');
   }
 
-  // Wait out short interruptions (the user dragging, another agent's edit, start-up).
+  // Wait out short interruptions: the user dragging, another agent's edit, start-up, and clips that
+  // Kdenlive is still reading in, which can take longer.
   async request(method, params = {}, ms = 15000, patience = 6000) {
-    const until = Date.now() + patience;
+    const began = Date.now();
     for (;;) {
       try {
         return await this.send(method, params, ms);
       } catch (e) {
-        if (!['user_busy', 'busy', 'not_ready'].includes(e.code) || Date.now() > until) throw e;
-        await sleep(150);
+        const most = { user_busy: patience, busy: patience, not_ready: patience, loading: Math.max(patience, 30000) }[e.code] ?? 0;
+        if (Date.now() - began >= most) throw e;
+        await sleep(e.code === 'loading' ? 50 : 150);
       }
     }
   }

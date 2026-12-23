@@ -79,6 +79,17 @@ const music = make('music.mp3', ['-f', 'lavfi', '-i', 'sine=220:d=30', '-c:a', '
 await good('edit', edit('place', { do: 'place', file: one, track: 'V1', at: 0 }, { do: 'place', file: two, track: 'V2', at: 5, in: 2, length: 4, only: 'video' }, { do: 'place', file: music, track: 'A2', at: 0, length: 20 }), /V1 interview one\.mp4 0:00–0:20 \+A1/, /V2 b-roll\.mp4 0:05–0:09 from 0:02/, /A2 music\.mp3 0:00–0:20/);
 
 if (part === 'all' || part === 'edits') {
+  await check('many clips at once, while the project is being read', async () => {
+    const files = Array.from({ length: 8 }, (_, n) => path.join(dir, `many ${n + 1}.mp4`));
+    for (const f of files) fs.copyFileSync(two, f);
+    // Kdenlive freezes if it saves while it is reading a clip, and reading the project means saving a copy.
+    const all = await Promise.all([tool('kdenlive', { do: 'import', files }), ...Array.from({ length: 6 }, () => tool('timeline', {}))]);
+    for (const r of all) assert.ok(r.ok, r.text);
+    assert.equal(all[0].text.match(/many \d\.mp4 \(video\+audio, 0:12\)/g).length, 8);
+    await bad('edit', edit('x', { do: 'place', file: path.join(dir, 'not there.mp4'), at: 40 }), /There is no file/);
+    fs.writeFileSync(path.join(dir, 'broken.mp4'), 'this is not a film');
+    await bad('kdenlive', { do: 'import', files: [path.join(dir, 'broken.mp4')] }, /did not take in broken\.mp4/);
+  });
   await check('a failing list of edits changes nothing', async () => {
     const before = await state();
     await bad('edit', edit('x', { do: 'delete', clip: 'V2@6' }, { do: 'cut', at: 3 }, { do: 'move', clip: 'V1@1', by: -10 }), /Op 3 \(move\).*unchanged/s);
@@ -95,6 +106,18 @@ if (part === 'all' || part === 'edits') {
     await good('kdenlive', { do: 'redo' });
     assert.match(await state(), /length 0:18/);
     await good('kdenlive', { do: 'undo' });
+  });
+  await check('a file that an edit brought in goes along with it', async () => {
+    const before = await state();
+    const [a, b] = ['first.mp4', 'second.mp4'].map((n) => (fs.copyFileSync(two, path.join(dir, n)), path.join(dir, n)));
+    await good('edit', edit('first', { do: 'place', file: a, track: 'V2', at: 30, length: 2 }));
+    await good('edit', edit('second', { do: 'place', file: b, track: 'V2', at: 34, length: 2 }));
+    await good('kdenlive', { do: 'undo', steps: 2 }, /^Undid: Claude: second, Claude: first$/);
+    assert.equal(await state(), before);
+    assert.doesNotMatch((await good('timeline', {})).text, /first\.mp4|second\.mp4/);
+    await good('kdenlive', { do: 'redo' }, /^Redid: Claude: first$/);
+    assert.match(await state(), /V2 .*first\.mp4|first\.mp4 0:30/);
+    await good('kdenlive', { do: 'undo' }, /^Undid: Claude: first$/);
   });
   await check('cut, ripple trim, cross-fade', async () => {
     await good('edit', edit('mix', { do: 'cut', at: 10 }, { do: 'trim', clip: 'V1@11', start: 11, ripple: true }, { do: 'crossfade', clip: 'V1@11' }), /crossfade 0:01/);

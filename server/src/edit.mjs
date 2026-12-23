@@ -8,6 +8,7 @@ import { KdenliveError } from './bridge.mjs';
 import { animated, isAnimated } from './catalog.mjs';
 import { align, effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
 import { EASE } from './animate.mjs';
+import { claim } from './history.mjs';
 import { freeName, mediaFolder } from './look.mjs';
 import { describeItem, drop, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
 import { above } from './room.mjs';
@@ -27,6 +28,7 @@ export class Editor {
     Object.assign(this, info);
     this.touched = new Set();
     this.lines = [];
+    this.steps = Symbol(); // its steps in the undo history belong together
   }
 
   static async on(c) {
@@ -84,23 +86,22 @@ export class Editor {
     const ids = {};
     for (const f of files) {
       const hit = bin.find((b) => b.file && samePath(b.file, f));
-      if (hit) {
-        ids[f] = hit;
-        continue;
-      }
-      if (!path.isAbsolute(f) || !fs.existsSync(f)) refuse(`There is no file at ${f}. Give the full path.`);
-      const known = new Set(bin.map((b) => b.id));
-      await this.call('mainwindow', 'addProjectClip', f, '-1');
-      const title = /\.kdenlivetitle$/i.test(f);
-      const until = Date.now() + 25000;
-      let got;
-      for (let n = 0; !got; n++) {
-        await sleep(n < 10 ? 40 : 200);
-        bin = (await readProject(this.c)).bin;
-        got = bin.find((b) => !known.has(b.id) && (title ? b.kind === 'title' : samePath(b.file, f)) && b.length > 0);
-        if (!got && Date.now() > until) refuse(`Kdenlive did not take in ${path.basename(f)}. It may not be able to read this file.`);
-      }
-      ids[f] = got;
+      if (hit) ids[f] = hit;
+      else if (!path.isAbsolute(f) || !fs.existsSync(f)) refuse(`There is no file at ${f}. Give the full path.`);
+    }
+    const known = new Set(bin.map((b) => b.id));
+    const coming = files.filter((f) => !ids[f]);
+    for (const f of coming) await claim(this.c, this.steps, () => this.call('mainwindow', 'addProjectClip', f, '-1'));
+    // The project can be read again once every clip is there, so what is missing then will not come.
+    let until = 0;
+    for (let n = 0; coming.some((f) => !ids[f]); n++) {
+      if (n) await sleep(n < 10 ? 40 : 200);
+      bin = (await readProject(this.c)).bin;
+      until ||= Date.now() + 4000;
+      const fresh = bin.filter((b) => !known.has(b.id) && b.length > 0);
+      for (const f of coming) ids[f] ??= fresh.find((b) => (/\.kdenlivetitle$/i.test(f) ? b.kind === 'title' && b.name === path.basename(f) : samePath(b.file, f)));
+      const missing = coming.filter((f) => !ids[f]);
+      if (missing.length && Date.now() > until) refuse(`Kdenlive did not take in ${missing.map((f) => path.basename(f)).join(', ')}. It may not be able to read ${missing.length > 1 ? 'these files' : 'this file'}.`);
     }
     this.bin = bin;
     return ids;
@@ -685,7 +686,7 @@ async function carryOut(ed, { ops, label, agent, quick }, me) {
       }
     }
     // The bridge shows a name tag of its own where there is no panel to do it better.
-    await c.send('commit', crew.watched() ? {} : { where: { clips: [...ed.touched] } });
+    await claim(c, ed.steps, () => c.send('commit', crew.watched() ? {} : { where: { clips: [...ed.touched] } }));
   } catch (e) {
     await c.send('rollback', {}, 10000).catch(() => {});
     e.message += e.code === 'gone' ? ' Kdenlive offers to recover the project when it is opened again.' : ' The timeline is unchanged.';

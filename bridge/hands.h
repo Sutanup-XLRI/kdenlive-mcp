@@ -7,6 +7,7 @@
 #pragma once
 
 #include "crew.h"
+#include "loading.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
@@ -1371,6 +1372,16 @@ private:
         if (QApplication::mouseButtons() != Qt::NoButton) { // the user is in the middle of something
             if (++m_waited > 60) {
                 end(s("The user is holding a mouse button in Kdenlive. Try again in a moment."));
+            } else {
+                later(100, [this, n]() { step(n); });
+            }
+            return;
+        }
+        // Any step may be one that saves the project.
+        const QString clip = clipBeingRead(clipList(mainWindow()));
+        if (!clip.isEmpty()) {
+            if (++m_waited > 250) {
+                end(s("Kdenlive is still reading \"%1\" into the project bin. Try again in a moment.").arg(clip));
             } else {
                 later(100, [this, n]() { step(n); });
             }

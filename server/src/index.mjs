@@ -11,6 +11,7 @@ import { findEffects } from './catalog.mjs';
 import * as crew from './crew.mjs';
 import { edit } from './edit.mjs';
 import { graphic } from './graphic.mjs';
+import { claim, undo } from './history.mjs';
 import { open, prepare, sweepScratch } from './launch.mjs';
 import { background, frames, render, renderStatus } from './look.mjs';
 import * as panel from './panel.mjs';
@@ -95,7 +96,7 @@ Only if no style fits, write html (HTML/CSS/SVG/canvas): the body is the full vi
     description: `status – connection, project, undo history
 open {[path], brief: 1-3 sentences on what the user is making and wants} – start Kdenlive with the Claude panel beside it, and open a project
 save {[path]}   goto {at}
-undo {[steps=1], [any]} – takes back Claude's latest edits; any:true also takes back the user's own
+undo {[steps=1], [any]} – takes back Claude's latest calls, one per step; any:true also takes back the user's own
 redo {[steps]}
 find {text} – search effects; an exact id shows its settings
 import {files:[…]} – add media to the bin
@@ -249,7 +250,7 @@ async function kdenliveTool(a, me) {
       return [
         `Kdenlive ${c.info.kdenlive}, ${c.info.window}${c.info.modified ? ', unsaved changes' : ''}. Claude is ${c.info.enabled ? 'on' : 'off (the user can switch it on with the Claude button)'}.`,
         c.info.dialog ? dialogText(c.info.dialog) : '',
-        u ? `Latest steps: ${u.recent.length ? u.recent.join(' < ') : 'none'}` : '',
+        u ? `Latest steps: ${u.recent.length ? u.recent.slice(0, 15).join(' < ') : 'none'}` : '',
       ].filter(Boolean).join('\n');
     } finally {
       c.close();
@@ -280,24 +281,8 @@ async function kdenliveTool(a, me) {
         return `The playhead is at ${fmt(f, fps)}.`;
       }
       case 'undo':
-      case 'redo': {
-        const done = [];
-        for (let n = 0; n < Math.max(1, a.steps ?? 1); n++) {
-          const u = await c.request('undo_state');
-          if (a.do === 'undo') {
-            const top = u.recent[0];
-            if (!top) break;
-            if (!a.any && !/^Claude\b/.test(top) && byHand.get(u.index - 1) !== top) {
-              if (done.length) break;
-              refuse(`The latest step is the user's own ("${top}"), so nothing was undone. Ask them; any:true undoes it too.`);
-            }
-            done.push(top);
-          } else if (u.index >= u.count) break;
-          else done.push('1 step');
-          await c.request(a.do);
-        }
-        return done.length ? `${a.do === 'undo' ? 'Undid' : 'Redid'}: ${done.join(', ')}` : `There is nothing to ${a.do}.`;
-      }
+      case 'redo':
+        return undo(c, a, a.do === 'redo');
       case 'find':
         return findEffects(c.inst.exe, a.text, new Set((await c.request('actions')).map((x) => x.name.replace(/^effect_/, ''))));
       case 'import': {
@@ -321,21 +306,12 @@ async function kdenliveTool(a, me) {
   }, { changes: ['save', 'undo', 'redo', 'import'].includes(a.do) });
 }
 
-// What Claude did by hand gets Kdenlive's own names in the undo history, so keep in mind which it was.
-const byHand = new Map();
-
 async function windowTool(a, me) {
   return withKdenlive(async (c) => {
     await crew.calm();
-    const history = () => (a.do?.length ? c.request('undo_state').catch(() => null) : null);
-    if (a.do?.length && !c.info.dialog) await safely(c);
-    const before = await history();
-    try {
-      return await useWindow(a, me);
-    } finally {
-      const after = await history();
-      for (let i = before?.index ?? Infinity; i < (after?.index ?? 0); i++) byHand.set(i, after.recent[after.index - 1 - i]);
-    }
+    if (!a.do?.length) return useWindow(a, me);
+    if (!c.info.dialog) await safely(c);
+    return claim(c, Symbol(), () => useWindow(a, me));
   });
 }
 
@@ -348,7 +324,7 @@ async function advancedTool(a) {
       return hits.slice(0, 60).map((x) => `${x.name} – ${x.text}${x.enabled ? '' : ' (not available now)'}`).join('\n') || 'No such command.';
     }
     await safely(c);
-    const r = a.do === 'action' ? await c.request('action', { name: a.name }) : await c.request('call', { object: a.object, name: a.name, args: a.args || [] });
+    const r = await claim(c, Symbol(), () => (a.do === 'action' ? c.request('action', { name: a.name }) : c.request('call', { object: a.object, name: a.name, args: a.args || [] })));
     return r === null || r === undefined ? 'Done.' : JSON.stringify(r);
   }, { changes: ['call', 'action'].includes(a.do) });
 }
