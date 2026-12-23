@@ -2,13 +2,13 @@
 // that is not what was asked; the caller then puts everything back.
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { animate } from './animate.mjs';
 import { KdenliveError } from './bridge.mjs';
-import { isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
+import { isAnimated } from './catalog.mjs';
+import { effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
 import { EASE } from './animate.mjs';
-import { scratch } from './launch.mjs';
-import { describeItem, projectInfo, readProject, readTimeline } from './project.mjs';
+import { freeName, mediaFolder } from './look.mjs';
+import { describeItem, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
 import { fmt, toFrames } from './time.mjs';
 import { titleXml } from './title.mjs';
 
@@ -235,10 +235,16 @@ export class Editor {
     const i = this.clip(o.clip);
     const t = o.track !== undefined ? this.track(o.track) : this.tl.tracks.find((x) => x.id === i.track);
     const at = o.at !== undefined ? this.t(o.at) : i.start + this.t(o.by ?? 0);
+    const before = this.tl.items;
     const kind = (await this.call('model', 'isClip', i.id)) ? 'requestClipMove' : 'requestCompositionMove';
     const ok = kind === 'requestClipMove' ? await this.call('model', kind, i.id, t.id, at, true, true, true) : await this.call('model', kind, i.id, t.id, at, true, true);
     await this.read();
     const now = this.clip(i.id);
+    // A cross-faded clip can be pushed over its neighbour, which only stretches the cross-fade.
+    const mixes = (tl) => new Map(tl.map((x) => [x.id, x.mixDuration > 0 ? x.mixDuration : 0]));
+    const was = mixes(before);
+    const other = this.tl.items.find((x) => was.has(x.id) && was.get(x.id) !== mixes([x]).get(x.id));
+    if (ok && other) refuse(`${i.name} is part of a cross-fade, which this move would change. Remove the cross-fade first (crossfade with length 0), or move both clips.`);
     if (!ok || now.start !== at || now.track !== t.id) refuse(`${i.name} cannot move to ${t.tag} ${this.show(at)}; there is a clip in the way or a track is locked.`);
     this.note(`moved ${describeItem(now, this.fps, { lane: true })}`, i.id);
   }
@@ -315,8 +321,18 @@ export class Editor {
       const next = track().items.find((x) => x.start === i.end);
       i = next || refuse(`No clip touches the end of ${i.name}, so there is nothing to cross-fade to.`);
     }
-    if (!i.mixDuration && !track().items.some((x) => x.end === i.start)) refuse(`No clip touches the start of ${i.name}, so there is nothing to cross-fade from.`);
     const len = this.t(o.length ?? 1);
+    if (len < 1) {
+      if (!(i.mixDuration > 0)) refuse(`There is no cross-fade at the start of ${i.name}.`);
+      for (const x of [i, i.partner].filter((y) => y?.mixDuration > 0)) {
+        await this.call('model', 'requestMixSelection', x.id);
+        await this.call('timeline', 'deleteSelectedClips');
+      }
+      await this.read();
+      if (this.clip(i.id).mixDuration > 0) refuse('Kdenlive did not remove the cross-fade.');
+      return this.note(`removed the cross-fade before ${describeItem(this.clip(i.id), this.fps, { lane: true })}`, i.id);
+    }
+    if (!i.mixDuration && !track().items.some((x) => x.end === i.start)) refuse(`No clip touches the start of ${i.name}, so there is nothing to cross-fade from.`);
     if (!i.mixDuration) await this.call('timeline', 'mixClip', i.id, -1);
     await this.read();
     if (!(this.clip(i.id).mixDuration > 0)) refuse('Kdenlive could not cross-fade these clips: they need spare footage beyond the cut.');
@@ -331,11 +347,15 @@ export class Editor {
     for (const i of list(o.clip).map((r) => this.clip(r))) {
       if (!!i.disabled !== !o.on) {
         const before = await this.c.get('timeline', 'selection');
-        await this.call('model', 'requestAddToSelection', i.id, true, false);
-        await this.call('timeline', 'switchEnableState');
+        await this.call('model', 'requestAddToSelection', i.id, true, i.audioTrack); // the sound half alone, or picture and sound
+        await this.call('timeline', 'switchEnableState').catch((e) => {
+          if (e.code !== 'no_method') throw e;
+          return this.c.request('action', { name: o.on ? 'clip_enable_all' : 'clip_disable_all' }); // 26.12
+        });
         await this.call('model', 'requestClearSelection');
         if (before.length) await this.call('timeline', 'selectItems(QList<int>)', before);
         await this.read();
+        if (!!this.clip(i.id).disabled === !!o.on) refuse(`Kdenlive did not switch ${i.name} ${o.on ? 'on' : 'off'}.`);
       }
       this.note(`${i.name} on ${i.tag} is ${o.on ? 'on' : 'off'}`, i.id);
     }
@@ -345,7 +365,7 @@ export class Editor {
     const t = this.track(o.track);
     if (o.name !== undefined) await this.call('model', 'setTrackName', t.id, o.name);
     if (o.lock !== undefined) await this.call('model', 'setTrackLockedState', t.id, !!o.lock);
-    if (o.off !== undefined && !!o.off !== t.off) await this.call('timeline', 'hideTrack', t.id, !!o.off, false);
+    if (o.off !== undefined && !!o.off !== t.off) await this.call('timeline', 'hideTrack', t.id, !o.off, false); // its flag says whether to show
     await this.read();
     const now = this.tl.tracks.find((x) => x.id === t.id);
     if ((o.off !== undefined && now.off !== !!o.off) || (o.lock !== undefined && now.locked !== !!o.lock)) refuse(`Kdenlive did not change ${t.tag}.`);
@@ -367,12 +387,33 @@ export class Editor {
 
   // --- effects and motion ----------------------------------------------------
 
-  async change(i, f) {
+  // A clip's effects, each with a dependable "off".
+  async stack(i) {
     const xml = await this.c.request('clip_xml', { clip: i.id });
     const scene = parseScene(xml);
+    let off = scene.effects.map((e) => e.props.disable === '1');
+    if (scene.effects.some((e) => 'disable' in e.props && e.props.disable !== '1')) {
+      const file = await snapshot(this.c);
+      try {
+        off = effectsOff(fs.readFileSync(file, 'utf8'), this.fps, { start: i.start, duration: i.duration, binId: i.binId, ids: scene.effects.map((e) => e.attrs.id) });
+      } finally {
+        fs.rmSync(file, { force: true });
+      }
+      if (!off) refuse(`Kdenlive does not say which effects of ${i.name} are switched on, so changing them could switch one back on. Ask the user to do this one.`);
+    }
+    scene.effects.forEach((e, n) => {
+      e.off = off[n];
+      delete e.props.disable;
+    });
+    return { xml, scene };
+  }
+
+  async change(i, f) {
+    const { xml, scene } = await this.stack(i);
     const r = f(scene);
+    for (const e of scene.effects) if (e.off) e.props.disable = '1';
     await this.c.request('effects', { item: i.id, xml: writeScene(xml, scene) });
-    return { r, now: parseScene(await this.c.request('clip_xml', { clip: i.id })) };
+    return { r, now: (await this.stack(i)).scene };
   }
 
   async motion(i, spec) {
@@ -388,7 +429,7 @@ export class Editor {
       }
       e.props.rect = k.rect;
       e.props.rotation = k.rotation;
-      delete e.props.disable;
+      e.off = false;
       return k;
     });
     const got = now.effects.find((x) => x.attrs.id === 'qtblend');
@@ -412,8 +453,12 @@ export class Editor {
     }
   }
 
-  value(name, v, i, scene) {
-    if (!isKeyed(v)) return typeof v === 'boolean' ? (v ? '1' : '0') : String(v);
+  value(id, name, v, i, scene) {
+    if (!isKeyed(v)) {
+      const plain = typeof v === 'boolean' ? (v ? '1' : '0') : String(v);
+      // Kdenlive ignores a bare number where it expects keyframes.
+      return isAnimated(this.c.inst.exe, id, name) && !plain.includes('=') ? `${scene.in}=${plain}` : plain;
+    }
     const keys = v.map(([t, x, ease]) => {
       if (ease !== undefined && !(ease in EASE)) refuse(`Unknown ease "${ease}". Choose from: ${Object.keys(EASE).join(', ')}.`);
       const f = Math.min(i.duration - 1, Math.max(0, this.t(t)));
@@ -423,16 +468,23 @@ export class Editor {
     return writeKeys(keys.sort((a, b) => a.f - b.f));
   }
 
+  // Kdenlive crashes when given an effect it does not have, so its own menu decides.
+  async known(id) {
+    this.effects ??= new Set((await this.c.request('actions')).map((a) => a.name).filter((n) => n.startsWith('effect_')).map((n) => n.slice(7)));
+    if (!this.effects.has(id)) refuse(`Kdenlive has no effect "${id}". Search with kdenlive {do:"find", text:…}.`);
+  }
+
   async effect(o) {
+    if (!o.remove) await this.known(o.id);
     if (o.track !== undefined && o.clip === undefined) {
       const t = this.track(o.track);
       if (o.set || o.remove) refuse('On a whole track an effect can only be added with its standard settings here; the user can adjust it in Kdenlive.');
-      if (!(await this.call('model', 'addTrackEffect', t.id, o.id))) refuse(`Kdenlive has no effect "${o.id}" for ${t.tag}. Search with kdenlive {do:"find", text:…}.`);
+      if (!(await this.call('model', 'addTrackEffect', t.id, o.id))) refuse(`Kdenlive would not put ${o.id} on ${t.tag}.`);
       return this.note(`added ${o.id} to track ${t.tag}`);
     }
     for (const ref of list(o.clip)) {
       let i = this.clip(ref);
-      const stackOf = async (x) => parseScene(await this.c.request('clip_xml', { clip: x.id }));
+      const stackOf = async (x) => (await this.stack(x)).scene;
       const has = (s) => s.effects.some((e) => e.attrs.id === o.id);
       let stack = await stackOf(i);
       if (!has(stack) && i.partner) {
@@ -448,7 +500,7 @@ export class Editor {
         };
         if (!(await added(i))) {
           if (i.partner && (await added(i.partner))) i = i.partner;
-          else refuse(`Kdenlive has no effect "${o.id}" for ${i.name}. Search with kdenlive {do:"find", text:…}.`);
+          else refuse(`Kdenlive would not put ${o.id} on ${i.name}.`);
         }
         stack = await stackOf(i);
       }
@@ -458,16 +510,20 @@ export class Editor {
           if (o.remove) return scene.effects.splice(scene.effects.indexOf(e), 1);
           for (const [k, v] of Object.entries(o.set || {})) {
             if (!(k in e.props)) refuse(`${o.id} has no setting "${k}". It has: ${settings(e)}.`);
-            e.props[k] = this.value(k, v, i, scene);
+            e.props[k] = this.value(o.id, k, v, i, scene);
           }
-          if (o.on === false) e.props.disable = '1';
-          if (o.on === true) delete e.props.disable;
+          if (o.on !== undefined) e.off = !o.on;
         });
         stack = now;
         if (!!o.remove === has(stack)) refuse(`Kdenlive did not ${o.remove ? 'remove' : 'keep'} ${o.id} on ${i.name}.`);
       }
       const e = stack.effects.find((x) => x.attrs.id === o.id);
-      this.note(o.remove ? `removed ${o.id} from #${i.id} ${i.name}` : `${o.id} on ${i.tag}#${i.id}: ${settings(e)}`, i.id);
+      if (o.on !== undefined && e.off === o.on) refuse(`Kdenlive did not switch ${o.id} ${o.on ? 'on' : 'off'}.`);
+      for (const [k, v] of Object.entries(o.set || {})) {
+        const [got, want] = [parseKeys(e.props[k] ?? '')[0]?.v[0], Number(v)];
+        if (!isKeyed(v) && Number.isFinite(want) && !(Math.abs(got - want) <= Math.abs(want) * 0.01 + 1e-3)) refuse(`${o.id}: Kdenlive turned ${k} ${v} into ${e.props[k]}; it is probably out of range.`);
+      }
+      this.note(o.remove ? `removed ${o.id} from #${i.id} ${i.name}` : `${o.id} on ${i.tag}#${i.id}: ${settings(e)}${e.off ? ' (off)' : ''}`, i.id);
     }
   }
 
@@ -489,10 +545,9 @@ export class Editor {
     } catch (e) {
       refuse(e.message);
     }
-    const name = String(o.text).split('\n')[0].replace(/[^\p{L}\p{N} ]/gu, '').trim().slice(0, 40) || 'Title';
-    const dir = scratch(crypto.randomUUID());
-    fs.mkdirSync(dir);
-    const file = path.join(dir, `${name}.kdenlivetitle`);
+    const name = String(o.text).split('\n')[0].replace(/[^\p{L}\p{M}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 40) || 'Title';
+    // The project keeps pointing at this file, so it lives with the project's other media.
+    const file = freeName(path.join(mediaFolder(this.c), 'titles'), name, '.kdenlivetitle');
     fs.writeFileSync(file, xml);
     return file;
   }
@@ -541,7 +596,7 @@ export async function edit(c, { ops, label, agent }) {
     await c.send('commit', { where: { clips: [...ed.touched] } });
   } catch (e) {
     await c.send('rollback', {}, 10000).catch(() => {});
-    if (e instanceof KdenliveError || e.message) e.message += ' Nothing was changed.';
+    e.message += e.code === 'gone' ? ' Kdenlive offers to recover the project when it is opened again.' : ' The timeline is unchanged.';
     throw e;
   }
   return ed.lines;

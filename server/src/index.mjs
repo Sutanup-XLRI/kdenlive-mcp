@@ -10,7 +10,7 @@ import { findEffects } from './catalog.mjs';
 import { edit } from './edit.mjs';
 import { graphic } from './graphic.mjs';
 import { open, sweepScratch } from './launch.mjs';
-import { frames, render, renderStatus } from './look.mjs';
+import { background, frames, render, renderStatus } from './look.mjs';
 import { backupOnce, describeBin, describeTimeline, projectInfo, projectName, readProject, readTimeline } from './project.mjs';
 import { fmt, toFrames } from './time.mjs';
 
@@ -33,8 +33,8 @@ cut {at: time|[times], [track|clip]}  – default: all unlocked tracks
 trim {clip, [start], [end], [ripple]}  – new timeline start/end
 move {clip, [at|by], [track]}   slip {clip, by}   delete {clip|[clips], [ripple]}
 remove {from, to, [close=true]}  – cuts a section out of all tracks and closes up
-gap {at, length, [track]}   speed {clip, percent, [keep_pitch]}   enable {clip, on}
-fade {clip, [in], [out]}   crossfade {clip, [length=1], [side:"start"|"end"]}
+gap {at, length, [track]}   speed {clip, percent, [keep_pitch]}   enable {clip, on}  – a clip on an audio track: just its sound
+fade {clip, [in], [out]}   crossfade {clip, [length=1, 0 removes it], [side:"start"|"end"]}
 animate {clip, [in, out: left|right|top|bottom|fade|zoom|pop|spin, joined with "+"], [duration=0.5, out_duration], [ease: smooth|linear|fast|spring|bounce|soft], [zoom:{from=1,to=1.15,x,y (focus %), start, duration, ease}], [keys:[{t, x, y (px offset), scale, rotate, opacity 0-1, ease}]]}
 transform {clip, [scale, x, y (centre %), rotate, opacity]}  – resting size and place, e.g. picture-in-picture
 effect {clip|track, id, [set:{param: value | [[t, value, ease]]}], [remove], [on]}  – find ids and params with kdenlive find
@@ -94,7 +94,7 @@ undo {[steps=1], [any]} – takes back Claude's latest edits; any:true also take
 redo {[steps]}
 find {text} – search effects; an exact id shows its settings
 import {files:[…]} – add media to the bin
-render {[from, to, path, height]} – draft MP4 of a section   render_status
+render {[from, to, path, height]} – draft MP4 of a section   render_status – renders and graphics still being made
 dialog {[button], [set:{field:value}]} – read or answer a dialog Kdenlive is showing; ask the user first unless it is harmless`,
     inputSchema: {
       type: 'object',
@@ -135,6 +135,18 @@ async function withKdenlive(f) {
   }
 }
 
+// Tell about the safety copy once, with the first answer that succeeds.
+let copied = '';
+async function safely(c) {
+  const file = await backupOnce(c);
+  if (file) copied = `\n(Safety copy of the project from before Claude's first edit: ${file})`;
+}
+const andCopy = (text) => {
+  const t = text + copied;
+  copied = '';
+  return t;
+};
+
 const seconds = (args, fps, name, fallback) => (args[name] === undefined ? fallback : toFrames(args[name], fps));
 
 async function readTimelineTool(a) {
@@ -145,19 +157,21 @@ async function readTimelineTool(a) {
     const end = Math.max(0, ...tl.items.map((i) => i.end));
     const out = [`${projectName(c)}${c.info.modified ? ' (unsaved changes)' : ''}: ${p.W}x${p.H}, ${+p.fps.toFixed(3)} fps, length ${fmt(end, p.fps)}`];
     out.push(describeTimeline(tl, p.fps, { from: seconds(a, p.fps, 'from', 0), to: seconds(a, p.fps, 'to', Infinity) }));
-    const guides = await c.request('model', { object: 'guides', numbered: { text: 257, frame: 260 }, depth: 0 }).catch(() => []);
+    const guides = await c.request('model', { object: 'guides', numbered: { text: 257, frame: 259 }, depth: 0 }).catch(() => []);
     const marks = (guides || []).filter((g) => Number.isFinite(g.frame));
     if (marks.length) out.push('Markers: ' + marks.slice(0, 60).map((g) => `${fmt(g.frame, p.fps)} "${g.text}"`).join(', ') + (marks.length > 60 ? ` …${marks.length - 60} more` : ''));
-    if (wantBin) out.push('Bin:' + (p.bin.length ? '\n' + describeBin(p.bin.filter((b) => b.kind !== 'sequence').slice(0, 120), p.fps) : ' empty'));
+    if (wantBin) {
+      const bin = p.bin.filter((b) => b.kind !== 'sequence');
+      out.push(`Bin:${bin.length ? '\n' + describeBin(bin.slice(0, 120), p.fps) : ' empty'}${bin.length > 120 ? `\n  …${bin.length - 120} more` : ''}`);
+    }
     return out.join('\n');
   });
 }
 
 async function editTool(a) {
   return withKdenlive(async (c) => {
-    const saved = await backupOnce(c);
-    const lines = await edit(c, a);
-    return lines.join('\n') + (saved ? `\n(Safety copy of the project from before Claude's first edit: ${saved})` : '');
+    await safely(c);
+    return andCopy((await edit(c, a)).join('\n'));
   });
 }
 
@@ -172,19 +186,22 @@ async function lookTool(a) {
   });
 }
 
+// Drawing can take longer than a chat waits for one answer, so it goes on by itself if it must.
 async function graphicTool(a) {
-  return withKdenlive(async (c) => {
-    const saved = await backupOnce(c);
-    const { file, frames: n } = await graphic(c, a);
-    let lines;
+  const job = background(`the graphic "${a.name || 'graphic'}"`, async () => {
+    const drawn = await withKdenlive(async (c) => {
+      await safely(c);
+      return graphic(c, a);
+    });
     try {
-      lines = await edit(c, { label: a.name || 'motion graphic', agent: a.agent, ops: [{ do: 'place', file, track: a.track ?? 'V2', at: a.at, length: `${n}f` }] });
+      const lines = await withKdenlive((c) => edit(c, { label: a.name || 'motion graphic', agent: a.agent, ops: [{ do: 'place', file: drawn.file, track: a.track ?? 'V2', at: a.at, length: `${drawn.frames}f` }] }));
+      return `${lines.join('\n')}\nSaved as ${drawn.file}, with its .html source beside it.`;
     } catch (e) {
-      e.message += ` The graphic itself is ready: ${file}. Place it with edit {do:"place", file:…} somewhere free, or on another track.`;
+      e.message += ` The graphic itself is ready: ${drawn.file}. Place it with edit {do:"place", file:…} somewhere free, or on another track.`;
       throw e;
     }
-    return `${lines.join('\n')}\nSaved as ${file}, with its .html source beside it.` + (saved ? `\n(Safety copy of the project: ${saved})` : '');
   });
+  return andCopy(await job);
 }
 
 async function kdenliveTool(a) {
@@ -245,7 +262,7 @@ async function kdenliveTool(a) {
         return done.length ? `${a.do === 'undo' ? 'Undid' : 'Redid'}: ${done.join(', ')}` : `There is nothing to ${a.do}.`;
       }
       case 'find':
-        return findEffects(c.inst.exe, a.text);
+        return findEffects(c.inst.exe, a.text, new Set((await c.request('actions')).map((x) => x.name.replace(/^effect_/, ''))));
       case 'import': {
         if (!a.files?.length) refuse('import needs files.');
         const { Editor } = await import('./edit.mjs');
@@ -275,7 +292,7 @@ async function advancedTool(a) {
       const hits = (await c.request('actions')).filter((x) => w.every((y) => `${x.name} ${x.text}`.toLowerCase().includes(y)));
       return hits.slice(0, 60).map((x) => `${x.name} – ${x.text}${x.enabled ? '' : ' (not available now)'}`).join('\n') || 'No such command.';
     }
-    await backupOnce(c);
+    await safely(c);
     const r = a.do === 'action' ? await c.request('action', { name: a.name }) : await c.request('call', { object: a.object, name: a.name, args: a.args || [] });
     return r === null || r === undefined ? 'Done.' : JSON.stringify(r);
   });

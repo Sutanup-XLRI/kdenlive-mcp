@@ -43,3 +43,33 @@ export const writeKeys = (keys) => keys.map((k) => `${k.f}${k.ease}=${k.v.map(nu
 
 // What an effect parameter may look like when it changes over time: [[t, value, ease?], ...]
 export const isKeyed = (v) => Array.isArray(v) && v.length > 0 && v.every(Array.isArray);
+
+// Kdenlive's copy format forgets whether an effect is switched off once the clip has been
+// pasted onto; the project file does not. Finds the clip there by place, length, source and
+// effects, and answers with one on/off flag per effect (null if two clips cannot be told apart).
+export function effectsOff(xml, fps, { start, duration, binId, ids }) {
+  const frames = (s) => {
+    if (/^-?\d+$/.test(s)) return +s;
+    const [h, m, sec] = String(s).replace(',', '.').split(':').map(Number);
+    return Math.round((h * 3600 + m * 60 + sec) * fps);
+  };
+  const found = new Set();
+  for (const [, body] of xml.matchAll(/<playlist\b[^>]*>([\s\S]*?)<\/playlist>/g)) {
+    let pos = 0;
+    for (const m of body.matchAll(/<blank\b([^>]*)\/>|<entry\b([^>]*?)(?:\/>|>([\s\S]*?)<\/entry>)/g)) {
+      if (m[1] !== undefined) {
+        pos += frames(attrs(m[1]).length);
+        continue;
+      }
+      const a = attrs(m[2]);
+      const len = frames(a.out) - frames(a.in) + 1;
+      if (pos === start && len === duration && prop(m[3] || '', 'kdenlive:id') === String(binId)) {
+        const filters = [...(m[3] || '').matchAll(/<filter\b[^>]*>([\s\S]*?)<\/filter>/g)].map((f) => f[1]).filter((f) => prop(f, 'kdenlive_id'));
+        if (filters.map((f) => prop(f, 'kdenlive_id')).join() === ids.join()) found.add(filters.map((f) => (parseInt(prop(f, 'disable'), 10) === 1 ? 1 : 0)).join(''));
+      }
+      pos += len;
+    }
+  }
+  return found.size === 1 ? [...[...found][0]].map((x) => x === '1') : null;
+}
+const prop = (xml, name) => unescape(xml.match(new RegExp(`<property name="${name}">([^<]*)</property>`))?.[1] || '');

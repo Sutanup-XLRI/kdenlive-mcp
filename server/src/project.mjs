@@ -6,7 +6,7 @@ import { attrs, unescape } from './effects.mjs';
 import { scratch } from './launch.mjs';
 import { fmt, toFrames } from './time.mjs';
 
-const ROLES = ['item', 'name', 'binId', 'start', 'duration', 'in', 'out', 'audio', 'trackTag', 'grouped', 'disabled', 'locked', 'effectNames', 'speed', 'fadeIn', 'fadeOut', 'mixDuration'];
+const ROLES = ['item', 'name', 'binId', 'start', 'duration', 'in', 'out', 'audio', 'trackTag', 'grouped', 'disabled', 'locked', 'effectNames', 'speed', 'fadeIn', 'fadeOut', 'mixDuration', 'clipState', 'clipStatus'];
 let counter = 0;
 
 // A copy of the project exactly as it is on screen; the open document and its file stay untouched.
@@ -74,7 +74,7 @@ export async function readTimeline(c) {
       audio: !!t.audio,
       locked: !!t.locked,
       off: !!t.disabled,
-      items: (t.children || []).map((i) => ({ ...i, id: i.item, end: i.start + i.duration, track: t.item, tag: t.trackTag, audioTrack: !!t.audio })).sort((a, b) => a.start - b.start),
+      items: (t.children || []).map((i) => ({ ...i, id: i.item, disabled: i.clipState === 3, missing: i.clipStatus === 2, end: i.start + i.duration, track: t.item, tag: t.trackTag, audioTrack: !!t.audio })).sort((a, b) => a.start - b.start),
     }))
     .reverse();
   // Top to bottom as on screen: V2, V1, A1, A2.
@@ -96,7 +96,7 @@ export async function readTimeline(c) {
 export function describeItem(i, fps, { lane = false } = {}) {
   const bits = [`#${i.id}`, i.name, `${fmt(i.start, fps)}–${fmt(i.end, fps)}`];
   if (lane) bits.splice(1, 0, i.tag);
-  if (i.in > 0) bits.push(`from ${fmt(i.in, fps)}`);
+  if (i.in > 0) bits.push(`from ${fmt(Math.round(i.in * Math.abs(i.speed || 1)), fps)}`); // in the source's own time
   if (i.speed && Math.abs(i.speed - 1) > 1e-6) bits.push(`speed ${Math.round(i.speed * 100)}%`);
   if (i.fadeIn > 0) bits.push(`fade-in ${fmt(i.fadeIn, fps)}`);
   if (i.fadeOut > 0) bits.push(`fade-out ${fmt(i.fadeOut, fps)}`);
@@ -105,6 +105,7 @@ export function describeItem(i, fps, { lane = false } = {}) {
   if (fx) bits.push(`[${fx}]`);
   if (i.partner && !i.audioTrack) bits.push(`+${i.partner.tag}#${i.partner.id}`);
   if (i.disabled) bits.push('(off)');
+  if (i.missing) bits.push('(FILE MISSING)');
   return bits.join(' ');
 }
 
@@ -114,7 +115,7 @@ export function describeTimeline(tl, fps, { from = 0, to = Infinity, limit = 160
   let hidden = 0;
   for (const t of tl.tracks) {
     const flags = [t.locked && 'locked', t.off && (t.audio ? 'muted' : 'hidden')].filter(Boolean).join(', ');
-    const items = t.items.filter((i) => i.end > from && i.start < to && !(i.partner && i.audioTrack && !i.effectNames?.length && i.fadeIn === i.partner.fadeIn && i.fadeOut === i.partner.fadeOut));
+    const items = t.items.filter((i) => i.end > from && i.start < to && !(i.partner && i.audioTrack && !i.effectNames?.length && i.fadeIn === i.partner.fadeIn && i.fadeOut === i.partner.fadeOut && i.disabled === i.partner.disabled));
     const visible = items.slice(0, Math.max(0, limit - shown));
     shown += visible.length;
     hidden += items.length - visible.length;
@@ -137,7 +138,7 @@ export async function backupOnce(c) {
   const dir = path.join(HOME, 'backups');
   fs.mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-  const file = path.join(dir, `${projectName(c).replace(/\.kdenlive$/i, '').replace(/[^\p{L}\p{N} _.-]/gu, '_')}-${stamp}.kdenlive`);
+  const file = path.join(dir, `${projectName(c).replace(/\.kdenlive$/i, '').replace(/[^\p{L}\p{M}\p{N} _.-]/gu, '_')}-${stamp}.kdenlive`);
   await snapshot(c, file);
   saved.add(key);
   const old = fs.readdirSync(dir).filter((f) => f.endsWith('.kdenlive')).map((f) => path.join(dir, f)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);

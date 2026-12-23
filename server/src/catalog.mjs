@@ -32,16 +32,20 @@ const real = (v, p) => {
   return Number.isFinite(n) && Number.isFinite(f) && f ? +(n / f).toFixed(4) : v;
 };
 
+const KEYED = /^(animated|animatedrect|geometry|keyframe|simplekeyframe|animatedfakerect|animatedpoint|animatedfakepoint)$/;
+export const isAnimated = (exe, id, name) => KEYED.test(load(exe).find((e) => e.id === id)?.params.find((p) => p.name === name)?.type || '');
+
 function param(p) {
   if (['readonly', 'hidden'].includes(p.type) || !p.name) return null;
   const range = p.min !== undefined && p.max !== undefined && !/%/.test(p.min + p.max) ? ` ${real(p.min, p)}..${real(p.max, p)}` : '';
   const list = p.paramlist ? ` one of ${p.paramlist.split(';').slice(0, 14).join('|')}${p.choices ? ` (${p.choices.split(',').slice(0, 14).join('|')})` : ''}` : '';
-  const keyed = /^(animated|animatedrect|geometry|keyframe|simplekeyframe|animatedfakerect|animatedpoint|animatedfakepoint)$/.test(p.type || '') ? ' keyframes ok' : '';
+  const keyed = KEYED.test(p.type || '') ? ' keyframes ok' : '';
   return `    ${p.name}${p.label && p.label !== p.name ? ` "${p.label}"` : ''}: ${p.type || 'text'}${range}${list}${p.default !== undefined ? ` default ${String(p.default).slice(0, 40)}` : ''}${keyed}`;
 }
 
-export function findEffects(exe, text) {
-  const list = load(exe);
+// usable: the ids Kdenlive really offers; it hides some that its files describe.
+export function findEffects(exe, text, usable) {
+  const list = load(exe).filter((e) => usable.has(e.id));
   if (!list.length) return 'Kdenlive\'s effect descriptions were not found next to the program.';
   const words = String(text || '').toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return `${list.length} effects. Search with text, e.g. "blur", "chroma key", "compressor".`;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { animate } from '../server/src/animate.mjs';
-import { parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
+import { effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
 import { fmt, toFrames } from '../server/src/time.mjs';
 import { titleXml } from '../server/src/title.mjs';
 
@@ -65,4 +65,15 @@ test('title text is escaped', () => {
   const x = titleXml({ text: 'Tom & "Jerry" <3\nline two' }, { W: 1920, H: 1080, frames: 100 });
   assert.match(x, /Tom &amp; &quot;Jerry&quot; &lt;3\nline two/);
   assert.throws(() => titleXml({ text: 'x', color: 'reddish' }, { W: 1, H: 1, frames: 1 }), /not a colour/);
+});
+
+test('switched-off effects are found in the project file', () => {
+  const f = (id, off) => `<filter id="f"><property name="kdenlive_id">${id}</property>${off === null ? '' : `<property name="disable">${off}</property>`}</filter>`;
+  const entry = (a, b, ...fx) => `<entry in="${a}" out="${b}" producer="p"><property name="kdenlive:id">4</property>${fx.join('')}</entry>`;
+  const xml = `<playlist id="1"><blank length="00:00:01.000"/>${entry('00:00:00.000', '00:00:01.960', f('blur', 1), f('grey', null))}${entry('00:00:00.000', '00:00:01.960', f('blur', null), f('grey', 1))}</playlist>`;
+  const at = (start) => effectsOff(xml, 25, { start, duration: 50, binId: 4, ids: ['blur', 'grey'] });
+  assert.deepEqual(at(25), [true, false]);
+  assert.deepEqual(at(75), [false, true]);
+  assert.equal(at(30), null);
+  assert.equal(effectsOff(xml + xml.replace('>1<', '>0<'), 25, { start: 25, duration: 50, binId: 4, ids: ['blur', 'grey'] }), null);
 });

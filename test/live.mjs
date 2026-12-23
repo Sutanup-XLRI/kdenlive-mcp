@@ -1,0 +1,187 @@
+// Checks the whole chain against a real, running Kdenlive with an EMPTY, unsaved project:
+//   node test/live.mjs [edits|pictures]
+// It makes its own test clips, and refuses to touch a project that has anything in it.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const server = spawn(process.execPath, [path.join(here, '../server/dist/index.mjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
+const waiting = new Map();
+let buf = '';
+let next = 0;
+server.stdout.on('data', (d) => {
+  buf += d;
+  for (let n; (n = buf.indexOf('\n')) >= 0; buf = buf.slice(n + 1)) {
+    const r = JSON.parse(buf.slice(0, n));
+    waiting.get(r.id)?.(r);
+  }
+});
+const rq = (method, params) => new Promise((r) => (waiting.set(++next, r), server.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: next, method, params }) + '\n')));
+async function tool(name, args) {
+  const r = await rq('tools/call', { name, arguments: args });
+  const c = r.result?.content ?? [];
+  return { ok: !!r.result && !r.result.isError, text: c.filter((x) => x.type === 'text').map((x) => x.text).join('\n') || JSON.stringify(r.error ?? ''), image: c.find((x) => x.type === 'image') };
+}
+let passed = 0;
+const failed = [];
+async function check(name, f) {
+  const t = Date.now();
+  try {
+    await f();
+    passed++;
+    console.log(`ok   ${name} (${Date.now() - t} ms)`);
+  } catch (e) {
+    failed.push(name);
+    console.log(`FAIL ${name}: ${e.message.slice(0, 700)}`);
+  }
+}
+const good = async (name, args, ...wants) => {
+  const r = await tool(name, args);
+  assert.ok(r.ok, r.text);
+  for (const w of wants) assert.match(r.text, w);
+  return r;
+};
+const bad = async (name, args, want) => {
+  const r = await tool(name, args);
+  assert.ok(!r.ok, `should have been refused: ${r.text}`);
+  assert.match(r.text, want);
+};
+const edit = (label, ...ops) => ({ label, ops });
+const state = async () => (await good('timeline', {})).text.split('\nBin:')[0].replace(' (unsaved changes)', '');
+
+const part = process.argv[2] || 'all';
+await rq('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'live-test', version: '1' } });
+const first = await good('timeline', {}, /Untitled/);
+assert.ok(!first.text.includes('#') && /Bin: empty/.test(first.text), 'Open an empty project first; this test does not touch anything else.');
+const info = await good('kdenlive', { do: 'status' });
+console.log(info.text.split('\n')[0]);
+
+const dir = path.join(os.homedir(), '.kdenlive-claude', 'test-media');
+fs.mkdirSync(dir, { recursive: true });
+const inst = path.join(os.homedir(), '.kdenlive-claude', 'instances');
+const exe = JSON.parse(fs.readFileSync(path.join(inst, fs.readdirSync(inst)[0]), 'utf8')).exe;
+const ffmpeg = path.join(path.dirname(exe), process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+const make = (name, args) => {
+  const f = path.join(dir, name);
+  if (!fs.existsSync(f)) execFileSync(ffmpeg, ['-v', 'error', '-y', ...args, f]);
+  return f;
+};
+const h264 = ['-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest'];
+const one = make('interview one.mp4', ['-f', 'lavfi', '-i', 'color=0x2040a0:s=1280x720:r=25:d=20', '-f', 'lavfi', '-i', 'sine=440:d=20', ...h264]);
+const two = make('b-roll.mp4', ['-f', 'lavfi', '-i', 'color=0x20a040:s=1280x720:r=25:d=12', '-f', 'lavfi', '-i', 'sine=660:d=12', ...h264]);
+const music = make('music.mp3', ['-f', 'lavfi', '-i', 'sine=220:d=30', '-c:a', 'libmp3lame']);
+
+await good('edit', edit('place', { do: 'place', file: one, track: 'V1', at: 0 }, { do: 'place', file: two, track: 'V2', at: 5, in: 2, length: 4, only: 'video' }, { do: 'place', file: music, track: 'A2', at: 0, length: 20 }), /V1 interview one\.mp4 0:00–0:20 \+A1/, /V2 b-roll\.mp4 0:05–0:09 from 0:02/, /A2 music\.mp3 0:00–0:20/);
+
+if (part !== 'pictures') {
+  await check('a failing list of edits changes nothing', async () => {
+    const before = await state();
+    await bad('edit', edit('x', { do: 'delete', clip: 'V2@6' }, { do: 'cut', at: 3 }, { do: 'move', clip: 'V1@1', by: -10 }), /Op 3 \(move\).*unchanged/s);
+    assert.equal(await state(), before);
+  });
+  await check('one undo takes back a whole edit, redo brings it back', async () => {
+    const before = await state();
+    await good('edit', edit('several', { do: 'remove', from: 6, to: 8 }, { do: 'cut', at: 3 }, { do: 'marker', at: 2, text: 'Beat' }));
+    const after = await state();
+    assert.notEqual(after, before);
+    assert.match(after, /Markers: 0:02 "Beat"/);
+    await good('kdenlive', { do: 'undo' }, /Undid: Claude: several/);
+    assert.equal(await state(), before);
+    await good('kdenlive', { do: 'redo' });
+    assert.match(await state(), /length 0:18/);
+    await good('kdenlive', { do: 'undo' });
+  });
+  await check('cut, ripple trim, cross-fade', async () => {
+    await good('edit', edit('mix', { do: 'cut', at: 10 }, { do: 'trim', clip: 'V1@11', start: 11, ripple: true }, { do: 'crossfade', clip: 'V1@11' }), /crossfade 0:01/);
+    await bad('edit', edit('x', { do: 'move', clip: 'V1@1', at: 3 }), /cross-fade|cannot move/);
+    await good('edit', edit('unmix', { do: 'crossfade', clip: 'V1@12', length: 0 }), /removed the cross-fade/);
+  });
+  await check('speed, gap and slip', async () => {
+    await good('edit', edit('speed', { do: 'cut', at: 12, track: 'V1' }, { do: 'gap', at: 12, length: 10 }, { do: 'speed', clip: 'V1@11.9', percent: 50 }), /0:10–0:14 .*speed 50%/);
+    await good('edit', edit('slip', { do: 'slip', clip: 'V2@6', by: 1 }), /0:05–0:09 from 0:03/);
+    await bad('edit', edit('x', { do: 'speed', clip: 'V1@1', percent: 10 }), /not enough room/);
+  });
+  await check('fades and sound level', () => good('edit', edit('fade', { do: 'fade', clip: 'V1@1', in: 1, out: 0.4 }, { do: 'volume', clip: 'V1@1', db: -6 }, { do: 'volume', clip: 'A2@3', db: [[0, -30], [2, -12]] }), /fade-in 0:01 fade-out 0:00\.4/, /volume on A1#\d+: level=0=-6/, /level=0=-30;50=-12/));
+  await check('fades can be changed and removed', () => good('edit', edit('fade', { do: 'fade', clip: 'V1@1', in: 0.2, out: 0 }), /fade-in 0:00\.2 (?!fade-out)/));
+  await check('effects with keyframes; unknown ones are refused, not passed on', async () => {
+    await good('edit', edit('fx', { do: 'effect', clip: 'V1@1', id: 'avfilter.gblur', set: { 'av.sigma': [[0, 40], [2, 0]] } }), /av\.sigma=0=40;50=0/);
+    await bad('edit', edit('x', { do: 'effect', clip: 'V1@1', id: 'no.such.effect' }), /no effect/);
+    await bad('edit', edit('x', { do: 'effect', clip: 'V1@1', id: 'avfilter.gblur', set: { strength: 1 } }), /no setting "strength"/);
+    await good('edit', edit('fx off', { do: 'effect', clip: 'V1@1', id: 'avfilter.gblur', on: false }), /avfilter\.gblur .*\(off\)/);
+    await good('edit', edit('fx 2', { do: 'effect', clip: 'V1@1', id: 'greyscale' }));
+    await good('edit', edit('fx 3', { do: 'transform', clip: 'V1@1', scale: 0.9 }));
+    await good('edit', edit('still off', { do: 'effect', clip: 'V1@1', id: 'avfilter.gblur', set: { 'av.steps': 2 } }), /av\.steps=2.*\(off\)/);
+    await good('edit', edit('fx on', { do: 'effect', clip: 'V1@1', id: 'avfilter.gblur', on: true }), /av\.steps=2(?!.*\(off\))/);
+    await good('edit', edit('fx gone', { do: 'effect', clip: 'V1@1', id: 'avfilter.gblur', remove: true }), /removed/);
+    await good('kdenlive', { do: 'find', text: 'avfilter.gblur' }, /av\.sigma .*keyframes ok/);
+  });
+  await check('tracks: add, name, hide, mute, lock', async () => {
+    await good('edit', edit('track', { do: 'add_track', kind: 'video', name: 'Graphics' }, { do: 'place', clip: 'b-roll.mp4', track: 'Graphics', at: 1, length: 2, only: 'video' }), /added track V3 "Graphics"/);
+    await good('edit', edit('track', { do: 'track', track: 'A2', name: 'Music', off: true }, { do: 'track', track: 'V3', off: true, lock: true }), /A2 "Music" muted/, /V3 "Graphics" locked hidden/);
+    await bad('edit', edit('x', { do: 'delete', clip: 'V3@1.5' }), /locked/);
+    await good('edit', edit('track', { do: 'track', track: 'A2', off: false }, { do: 'track', track: 'V3', off: false, lock: false }));
+  });
+  await check('push and replace make room', async () => {
+    await good('edit', edit('push', { do: 'place', clip: 'b-roll.mp4', track: 'V1', at: 2, in: 0, length: 1, room: 'push' }), /V1 b-roll\.mp4 0:02–0:03/);
+    await good('edit', edit('replace', { do: 'place', clip: 'b-roll.mp4', track: 'V1', at: 4, in: 0, length: 1, room: 'replace', only: 'video' }), /V1 b-roll\.mp4 0:04–0:05/);
+    await bad('edit', edit('x', { do: 'place', clip: 'interview one.mp4', track: 'V1', at: 1 }), /does not fit/);
+  });
+  await check('on/off and markers', async () => {
+    await good('edit', edit('misc', { do: 'enable', clip: 'V1@1', on: false }, { do: 'marker', at: 1, text: 'A' }, { do: 'marker', at: 1, delete: true }), /is off/, /deleted the marker/);
+    assert.match(await state(), /V1:\n  #\d+ interview one\.mp4 0:00–0:02 .*\(off\)/);
+    await good('edit', edit('on', { do: 'enable', clip: 'V1@1', on: true }, { do: 'enable', clip: 'A1@1', on: false }));
+    const s = await state();
+    assert.doesNotMatch(s, /V1:\n  #\d+ [^\n]*\(off\)/);
+    assert.match(s, /A1:[^]*?0:00–0:02 .*\(off\)/);
+  });
+  await check('three agents at once', async () => {
+    const r = await Promise.all(['One', 'Two', 'Three'].map((agent, n) => tool('edit', { agent, label: `job ${n}`, ops: [{ do: 'marker', at: 20 + n, text: agent }] })));
+    for (const x of r) assert.ok(x.ok, x.text);
+    await good('kdenlive', { do: 'status' }, /Claude \(One\): job 0/, /Claude \(Two\): job 1/, /Claude \(Three\): job 2/);
+  });
+  await check('undoing everything gives back the start', async () => {
+    await good('kdenlive', { do: 'undo', steps: 200 });
+    assert.ok(!(await state()).includes('#'));
+  });
+}
+if (part !== 'edits') {
+  const pixel = async (at, x, y) => {
+    const r = await good('look', { at: [at], width: 640 });
+    const f = path.join(dir, 'look.jpg');
+    fs.writeFileSync(f, Buffer.from(r.image.data, 'base64'));
+    return [...execFileSync(ffmpeg, ['-v', 'error', '-i', f, '-vf', `format=rgb24,crop=4:4:${x}:${y}`, '-f', 'rawvideo', '-']).subarray(0, 3)];
+  };
+  const like = (a, b) => assert.ok(a.every((v, i) => Math.abs(v - b[i]) < 40), `${a} is not like ${b}`);
+  const blue = [32, 64, 160];
+  const green = [32, 160, 64];
+  await check('native motion shows in the picture', async () => {
+    await good('edit', edit('pip', { do: 'transform', clip: 'V2@6', scale: 0.5, x: 75, y: 25 }, { do: 'animate', clip: 'V2@6', in: 'right', duration: 1, ease: 'linear' }), /2 Kdenlive keyframes/);
+    like(await pixel(7, 480, 90), green);
+    like(await pixel(7, 160, 270), blue);
+    like(await pixel(5, 480, 90), blue); // still outside the frame
+    like(await pixel(7, 2, 180), blue); // no bars at the sides
+    like(await pixel(7, 636, 300), blue);
+  });
+  await check('a title is drawn and stays editable', async () => {
+    await good('edit', edit('title', { do: 'title', text: 'Tom & "Jerry"', at: 1, length: 3, position: 'center', box: '#ff0000' }), /V2 Tom Jerry/);
+    like(await pixel(2, 20, 180), [255, 0, 0]);
+  });
+  await check('a rendered graphic lands with transparency', async () => {
+    await good('graphic', { html: '<div style="position:absolute;left:0;top:0;width:960px;height:1080px;background:#ff8000;animation:a 1s linear"></div><style>@keyframes a{from{transform:translateX(-960px)}}</style>', duration: 2, at: 12, track: 'V2', name: 'half' }, /V2 half.*\.mov 0:12–0:14/);
+    like(await pixel(13.5, 100, 100), [255, 128, 0]);
+    like(await pixel(13.5, 500, 100), blue);
+    like(await pixel(12, 100, 100), blue);
+  });
+  await check('render a section', async () => {
+    const r = await good('kdenlive', { do: 'render', from: 5, to: 6, height: 360 }, /Rendered 0:05–0:06/);
+    assert.ok(fs.statSync(r.text.match(/ to (.*\.mp4) \(/)[1]).size > 1000);
+  });
+  await check('window picture', async () => assert.ok((await good('look', { window: true })).image));
+}
+console.log(`${passed} passed, ${failed.length} failed${failed.length ? ': ' + failed.join('; ') : ''}`);
+server.kill();
+process.exit(failed.length ? 1 : 0);
