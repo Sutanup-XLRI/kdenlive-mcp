@@ -1455,17 +1455,17 @@ private:
             }
         };
 
-        using Dir = QString (*)(const QString &);
+        using List = QStringList (*)(const QString &);
         using Add = void (*)(const QString &, const QString &);
 #ifdef Q_OS_WIN
-        QLibrary kio(QStringLiteral("libKF6KIOFileWidgets"));
+        QLibrary kio(QStringLiteral("libKF6KIOCore"));
 #else
-        QLibrary kio(QStringLiteral("KF6KIOFileWidgets"), 6);
+        QLibrary kio(QStringLiteral("KF6KIOCore"), 6);
 #endif
-        const auto dir = reinterpret_cast<Dir>(kio.resolve("_ZN11KRecentDirs3dirERK7QString"));
-        const auto add = reinterpret_cast<Add>(kio.resolve("_ZN11KRecentDirs3addERK7QStringS2_"));
+        const auto folders = reinterpret_cast<List>(kio.resolve("_ZN11KRecentDirs4listERK7QString"));
+        const auto addFolder = reinterpret_cast<Add>(kio.resolve("_ZN11KRecentDirs3addERK7QStringS2_"));
         const QString key = QStringLiteral(":KdenliveProjectsFolder");
-        const QString lastUsed = dir && add ? dir(key) : QString();
+        const QStringList used = folders && addFolder ? folders(key) : QStringList();
 
         say(false);
         bool ok = false;
@@ -1476,8 +1476,8 @@ private:
             throw;
         }
         say(true);
-        if (!lastUsed.isEmpty()) {
-            add(key, lastUsed);
+        for (auto it = used.crbegin(); it != used.crend(); ++it) {
+            addFolder(key, *it);
         }
         if (requireMainWindow()->isWindowModified()) {
             QMetaObject::invokeMethod(manager, "slotStartAutoSave", Qt::DirectConnection);
