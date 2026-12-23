@@ -10,7 +10,7 @@ import { KdenliveError, OWN, connect, dialogText } from './bridge.mjs';
 import { findEffects } from './catalog.mjs';
 import * as crew from './crew.mjs';
 import { edit } from './edit.mjs';
-import { graphic } from './graphic.mjs';
+import { finish, graphic } from './graphic.mjs';
 import { claim, undo } from './history.mjs';
 import { open, prepare, sweepScratch } from './launch.mjs';
 import { listen } from './listen.mjs';
@@ -195,9 +195,12 @@ async function editTool(a, me) {
   }, { changes: true });
 }
 
+// 75 is 1:15 for people. Times that are written another way stay as they are.
+const onTheClock = (t) => (Number.isFinite(Number(t)) ? `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}` : t);
+
 async function lookTool(a, me) {
   return withKdenlive(async (c) => {
-    me.point({ part: 'monitor' }, a.at?.length ? `looking at ${a.at.slice(0, 3).join(', ')}${a.at.length > 3 ? '…' : ''}` : 'looking at the window');
+    me.point({ part: 'monitor' }, a.at?.length ? `looking at ${a.at.slice(0, 3).map(onTheClock).join(', ')}${a.at.length > 3 ? '…' : ''}` : 'looking at the window');
     await crew.calm();
     if ((a.window || !a.at?.length) && crew.watched()) return useWindow({ see: true, list: false }, me);
     if (a.window || !a.at?.length) {
@@ -384,3 +387,4 @@ sweepScratch();
 prepare().catch(() => {});
 panel.serve((c) => (seen = place(c)));
 await server.connect(new StdioServerTransport());
+process.stdin.once('end', finish);

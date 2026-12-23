@@ -279,14 +279,21 @@ export function warm() {
   return studio;
 }
 
+let over = false;
 function rest() {
   clearTimeout(closing);
   closing = setTimeout(() => {
     if (films.length) return rest();
     studio?.browser?.process.kill();
     studio = null;
-  }, 90000);
+  }, over ? 300 : 90000);
   closing.unref();
+}
+
+/** Nobody will ask for another film: the browser goes as soon as the last one is drawn. */
+export function finish() {
+  over = true;
+  rest();
 }
 
 const open = (f) => !f.failed && f.next < f.frames.length && f.next - f.saved < 60;

@@ -1,6 +1,6 @@
 {
   "name": "kdenlive-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lets Claude edit in a running Kdenlive, live.",
   "license": "GPL-3.0-or-later",
   "private": true,

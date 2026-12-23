@@ -291,6 +291,8 @@ private:
     QDateTime m_chatSeen;
     bool m_told{false}; // this panel's Claude knows what was said there
     QString m_session; // this panel's own chat
+    QString m_own;     // the id a new chat was given, before Claude Code has said a word in it
+    bool m_broke{false}; // the connection broke at work, so part of the last message may be done
     QString m_brief;   // what was said before, where that chat is not kept on this computer
     QString m_folder;
     QString m_name;
@@ -652,6 +654,8 @@ private:
         m_ready = false;
         m_from.clear();
         m_session.clear();
+        m_own.clear();
+        m_broke = false;
         m_brief.clear();
         m_told = false;
         m_outbox.clear();
@@ -1083,6 +1087,10 @@ private:
                 aside += s("What was said before, in the user's chat in Claude Desktop that opened this window. It is the same chat to them:\n") + earlier + s("\n\n");
             }
             m_told = true;
+            if (std::exchange(m_broke, false)) {
+                aside += s("The connection to you broke while you were at work on the user's message before this one, so part of it may be done already. "
+                           "Compare with the timeline and do only what is still missing.\n\n");
+            }
             aside += now;
             if (!aside.trimmed().isEmpty()) {
                 content << QJsonObject{{s("type"), s("text")}, {s("text"), s("<kdenlive-now>\n") + aside.trimmed() + s("\n</kdenlive-now>")}};
@@ -1151,8 +1159,15 @@ private:
         for (const QJsonValue &a : rest) {
             args << a.toString();
         }
-        if (!m_session.isEmpty()) {
-            args << s("--resume") << m_session;
+        // A new chat gets its id from here. Otherwise it could not be found again if Claude Code fell
+        // silent before its first word.
+        if (m_session.isEmpty() && m_own.isEmpty()) {
+            m_own = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        }
+        if (m_session.isEmpty() && transcript(m_own).isEmpty()) {
+            args << s("--session-id") << m_own;
+        } else {
+            args << s("--resume") << (m_session.isEmpty() ? m_own : m_session);
         }
         m_ready = false;
         m_running = false;
@@ -1239,18 +1254,30 @@ private:
             m_running = false;
             m_stopping = false;
             m_outbox.clear();
+            broke();
             closeAll(false);
             setBusy(false);
             if (wanted) {
                 add(new Rule(s("Stopped"), page()));
                 return;
             }
-            note(s("Claude does not answer any more. Send your message again: that starts it again, and it still knows this chat."), QString(), nullptr, true);
+            note(s("Claude does not answer any more. Send your message again: that starts it again. It still knows this chat, and looks first at what is done already."), QString(), nullptr, true);
             if (m_composer->input->toPlainText().isEmpty()) {
                 m_composer->input->setPlainText(words);
                 m_composer->input->moveCursor(QTextCursor::End);
             }
         });
+    }
+
+    // What the next Claude has to know: that part of the work may be done, or everything from the
+    // beginning if not even the first message has arrived.
+    void broke()
+    {
+        if (m_session.isEmpty() && transcript(m_own).isEmpty()) {
+            m_told = false;
+        } else {
+            m_broke = true;
+        }
     }
 
     // The process has gone. While a message waits for its answer, that needs an explanation.
@@ -1267,24 +1294,32 @@ private:
         if (!waiting) {
             return; // the next message starts it again, in the same chat
         }
+        broke();
         if (neverStarted) {
             note(s("Claude Code could not be started."), QString(), nullptr, true);
+        } else if (needsSignIn(errors)) {
+            signedOut();
         } else {
-            explain(errors);
+            note(s("Claude stopped unexpectedly. Send your message again, or write \"Go on\": that starts it again. It still knows this chat, and looks first at what is done already.")
+                     + (errors.trimmed().isEmpty() ? QString() : s("\n\n") + elide(errors.trimmed(), 300)),
+                 QString(), nullptr, true);
         }
     }
 
     // An earlier chat of this panel that is not kept any more: say so and go on without it.
     bool lost(const QString &error)
     {
-        if (m_answered || m_session.isEmpty() || !error.contains(s("No conversation found"))) {
+        if (m_answered || !(error.contains(s("No conversation found")) || error.contains(s("already in use")))) {
             return false;
         }
+        const bool talked = !m_session.isEmpty();
+        m_told = m_told && talked;
         m_claude.stop();
         m_session.clear();
+        m_own.clear();
         m_outbox = m_unanswered + m_outbox;
         m_unanswered.clear();
-        if (!m_outbox.isEmpty()) {
+        if (talked && !m_outbox.isEmpty()) {
             note(s("This chat is not kept on this computer any more, so Claude does not remember it. It can still see the project."));
         }
         if (begin(m_outbox.isEmpty()) && !m_outbox.isEmpty()) {
@@ -1293,10 +1328,15 @@ private:
         return true;
     }
 
-    void explain(const QString &error)
+    static bool needsSignIn(const QString &error)
     {
         const QString e = error.toLower();
-        if (e.contains(s("/login")) || e.contains(s("not logged in")) || e.contains(s("authenticat")) || e.contains(s("oauth"))) {
+        return e.contains(s("/login")) || e.contains(s("not logged in")) || e.contains(s("authenticat")) || e.contains(s("oauth"));
+    }
+
+    void explain(const QString &error)
+    {
+        if (needsSignIn(error)) {
             signedOut();
         } else {
             note(error.isEmpty() ? s("Claude stopped unexpectedly. Send your message again to go on.") : elide(error, 500), QString(), nullptr, true);
