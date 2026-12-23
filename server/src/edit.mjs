@@ -94,8 +94,8 @@ export class Editor {
       const title = /\.kdenlivetitle$/i.test(f);
       const until = Date.now() + 25000;
       let got;
-      while (!got) {
-        await sleep(200);
+      for (let n = 0; !got; n++) {
+        await sleep(n < 10 ? 40 : 200);
         bin = (await readProject(this.c)).bin;
         got = bin.find((b) => !known.has(b.id) && (title ? b.kind === 'title' : samePath(b.file, f)) && b.length > 0);
         if (!got && Date.now() > until) refuse(`Kdenlive did not take in ${path.basename(f)}. It may not be able to read this file.`);
@@ -624,7 +624,7 @@ export function scene(ed, o) {
 }
 
 /** Run a list of edits as one undo step. All of them happen, or none. */
-export async function edit(c, { ops, label, agent }, me = crew.as(agent)) {
+export async function edit(c, { ops, label, agent, quick }, me = crew.as(agent)) {
   if (!Array.isArray(ops) || !ops.length) refuse('edit needs a list of ops.');
   const bad = ops.find((o) => !(o?.do in OPS) && o?.do !== 'title' && o?.do !== 'add_track');
   if (bad) refuse(`Unknown op "${bad.do}". Ops: ${[...Object.keys(OPS), 'title', 'add_track'].join(', ')}.`);
@@ -634,10 +634,10 @@ export async function edit(c, { ops, label, agent }, me = crew.as(agent)) {
     const first = scene(ed, ops[0]);
     me.point(first.at, first.say);
   }
-  return crew.inTurn(() => carryOut(ed, { ops, label, agent }, me));
+  return crew.inTurn(() => carryOut(ed, { ops, label, agent, quick }, me));
 }
 
-async function carryOut(ed, { ops, label, agent }, me) {
+async function carryOut(ed, { ops, label, agent, quick }, me) {
   const { c } = ed;
   const names = ops.map((o) => o.do);
 
@@ -661,7 +661,7 @@ async function carryOut(ed, { ops, label, agent }, me) {
   // still during an edit, so it is given a moment in between to draw.
   const steps = ops.flatMap((o, n) => (o.do === 'cut' && Array.isArray(o.at) ? o.at.map((at) => ({ ...o, at, n })) : [{ ...o, n }]));
   if (steps.length < ops.length) refuse('cut needs "at".');
-  let pace = Math.round(Math.min(240, Math.max(40, 1400 / steps.length)) / (crew.othersWait() ? 2 : 1));
+  let pace = quick ? 40 : Math.round(Math.min(240, Math.max(40, 1400 / steps.length)) / (crew.othersWait() ? 2 : 1));
 
   await c.request('transaction', { label: label || names.join(', '), agent }, 10000, 20000);
   try {

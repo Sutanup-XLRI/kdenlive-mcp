@@ -215,7 +215,7 @@ async function graphicTool(a, me) {
       }, { changes: true });
       const { at } = drawn;
       try {
-        const lines = await withKdenlive((c) => edit(c, { label: name, agent: a.agent, ops: [{ do: 'place', file: drawn.file, track: `id:${at.track}`, at: `${at.from}f`, length: `${drawn.frames}f` }] }, me), { changes: true });
+        const lines = await withKdenlive((c) => edit(c, { label: name, agent: a.agent, quick: true, ops: [{ do: 'place', file: drawn.file, track: `id:${at.track}`, at: `${at.from}f`, length: `${drawn.frames}f` }] }, me), { changes: true });
         me.did = name;
         return `${lines.join('\n')}\nSaved as ${drawn.file}, with its .html source beside it.`;
       } catch (e) {

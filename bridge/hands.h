@@ -1680,14 +1680,6 @@ private:
         const bool see = ask.value(s("see")).toBool();
         const bool list = ask.contains(s("list")) ? ask.value(s("list")).toBool() : !see && !ask.contains(s("steps"));
         QJsonObject o;
-        if (qEnvironmentVariableIsSet("HANDS_TREE") && find == s("!")) {
-            std::function<void(QWidget *, int)> dump = [&dump](QWidget *w, int d) {
-                fprintf(stderr, "TREE %*s%s '%s' %dx%d+%d+%d vis=%d track=%d cur=%d tip='%s' acc='%s'\n", d * 2, "", w->metaObject()->className(), qPrintable(w->objectName()), w->width(), w->height(), w->x(), w->y(), w->isVisible(), w->hasMouseTracking(), int(w->cursor().shape()), qPrintable(w->toolTip().left(50)), qPrintable(w->accessibleName()));
-                const auto k = w->children();
-                for (QObject *x : k) if (auto *y = qobject_cast<QWidget *>(x)) dump(y, d + 1);
-            };
-            for (QWidget *w : scope()) dump(w, 0);
-        }
         if (see) {
             picture(o);
         }

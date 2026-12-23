@@ -195,17 +195,24 @@ export async function describeProject(c, { from = 0, to = Infinity, bin = true, 
 
 export const projectName = (c) => (c.info.window || '').split(/\s*\[\*\]|\s+\/\s/)[0].trim() || 'Untitled';
 
-// One safety copy of the project before Claude first touches it in a session.
-const saved = new Set();
+/** One safety copy of the project before Claude first touches it in a session. Answers its name once. */
+const copies = new Map();
 export async function backupOnce(c) {
   const key = `${c.info.pid} ${projectName(c)}`;
-  if (saved.has(key)) return null;
+  // Helpers may start at the same moment. They all wait for the one copy.
+  if (copies.has(key)) return copies.get(key).then(() => null);
+  const copy = backup(c);
+  copies.set(key, copy);
+  copy.catch(() => copies.delete(key));
+  return copy;
+}
+
+async function backup(c) {
   const dir = path.join(HOME, 'backups');
   fs.mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
   const file = path.join(dir, `${projectName(c).replace(/\.kdenlive$/i, '').replace(/[^\p{L}\p{M}\p{N} _.-]/gu, '_')}-${stamp}.kdenlive`);
   await snapshot(c, { to: file });
-  saved.add(key);
   const old = fs.readdirSync(dir).filter((f) => f.endsWith('.kdenlive')).map((f) => path.join(dir, f)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
   for (const f of old.slice(50)) fs.rmSync(f, { force: true });
   return file;

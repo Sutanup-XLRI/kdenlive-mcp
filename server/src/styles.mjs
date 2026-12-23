@@ -38,7 +38,7 @@ const STYLES = {
 .t>div{animation:soft ${i}s ${OUT} both,fade ${r2(Math.min(0.7, d * 0.2))}s ease-in ${r2(d - Math.min(0.7, d * 0.2))}s forwards}
 .line{height:${px(2)};width:${px(520)};margin:${px(34)} auto 0;background:linear-gradient(90deg,transparent,var(--a),transparent);animation:open ${i}s ${OUT} ${r2(i * 0.45)}s both,fade .4s ease-in ${r2(d - 0.45)}s forwards}
 .s{font-size:${px(34)};letter-spacing:${wide('.42em')};margin-right:-${wide('.42em')};text-transform:uppercase;font-weight:400;opacity:.86;margin-top:${px(34)};text-align:center;animation:soft ${i}s ${OUT} ${r2(i * 0.6)}s both,fade .4s ease-in ${r2(d - 0.45)}s forwards}
-@keyframes drift{from{transform:scale(1)}to{transform:scale(1.055)}}@keyframes soft{from{opacity:0;filter:blur(${px(18)})}to{opacity:1;filter:blur(0)}}@keyframes open{from{transform:scaleX(0);opacity:0}}`,
+@keyframes drift{from{transform:scale(1)}to{transform:scale(1.055)}}@keyframes soft{from{opacity:0;filter:blur(${px(18)})}to{opacity:1;filter:none}}@keyframes open{from{transform:scaleX(0);opacity:0}}`,
         html: `<div><div class="t" data-fit=".84">${lines.map((l) => `<div>${esc(l)}</div>`).join('')}</div><div class="line"></div>${sub ? `<div class="s" data-fit=".8">${esc(sub)}</div>` : ''}</div>`,
       };
     },
@@ -51,9 +51,9 @@ const STYLES = {
       const hit = Math.min(0.34, each * 0.4);
       return {
         css: `.w{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;visibility:hidden}
-.w>div{font-weight:800;font-stretch:80%;font-size:${px(250)};line-height:1;text-transform:uppercase;text-align:center;text-shadow:0 ${px(10)} ${px(50)} rgba(0,0,0,.45)}
+.w>div{font-weight:800;font-stretch:80%;font-size:${px(250)};line-height:1;text-transform:uppercase;text-align:center;text-shadow:0 ${px(4)} ${px(14)} rgba(0,0,0,.4)}
 @keyframes on{0%{visibility:hidden}.01%,99.9%{visibility:visible}100%{visibility:hidden}}
-@keyframes hit{0%{transform:scale(2.7);opacity:0;filter:blur(${px(22)})}55%{opacity:1}100%{transform:scale(1);filter:blur(0)}}
+@keyframes hit{0%{transform:scale(2.7);opacity:0}55%{opacity:.9}100%{transform:scale(1)}}
 @keyframes push{from{scale:1}to{scale:1.06}}
 @keyframes shake{0%,100%{translate:0 0}15%{translate:${px(-14)} ${px(9)}}35%{translate:${px(11)} ${px(-8)}}55%{translate:${px(-7)} ${px(5)}}75%{translate:${px(4)} ${px(-3)}}}
 @keyframes flash{0%{opacity:.5}100%{opacity:0}}
@@ -317,10 +317,12 @@ export function styled(a, W, H, d) {
   const p = s.draw({ a, lines, sub: a.sub, items, px, u, W, H, d: Math.max(0.5, d), side, wide: (v) => (plain ? '0em' : v) });
   const font = a.font ? `"${String(a.font).replace(/["\\<>;{}]/g, '')}",${s.font}` : s.font;
   const back = colour(a.background) || s.background || 'transparent';
+  // Black under a gradient that lets nothing through says that the whole frame is covered.
+  const under = /gradient/.test(back) && !/transparent|rgba|hsla|\/|#(?:[\da-f]{4}|[\da-f]{8})\b/i.test(back) ? ';background-color:#000' : '';
   return `<!doctype html><html><head><meta charset="utf-8"><title>${esc(a.style)}</title><style>
-*{box-sizing:border-box}html,body{margin:0;width:${W}px;height:${H}px;overflow:hidden;background:transparent}
-body{--c:${colour(a.color, '#fff')};--a:${colour(a.accent, '#ffc83d')};color:var(--c);font-family:${font};-webkit-font-smoothing:antialiased;text-rendering:geometricPrecision}
-.stage{position:absolute;inset:0;padding:${r2(H * 0.09)}px ${r2(W * 0.06)}px;display:flex;align-items:${upright};justify-content:${side === 'left' ? 'flex-start' : side === 'right' ? 'flex-end' : 'center'};background:${back}}
+*{box-sizing:border-box}html,body{margin:0;width:${W}px;height:${H}px;overflow:hidden}
+body{background:${back}${under};--c:${colour(a.color, '#fff')};--a:${colour(a.accent, '#ffc83d')};color:var(--c);font-family:${font};-webkit-font-smoothing:antialiased;text-rendering:geometricPrecision}
+.stage{position:absolute;inset:0;padding:${r2(H * 0.09)}px ${r2(W * 0.06)}px;display:flex;align-items:${upright};justify-content:${side === 'left' ? 'flex-start' : side === 'right' ? 'flex-end' : 'center'}}
 @keyframes fade{to{opacity:0}}
 ${p.css}
 </style></head><body><div class="stage">${p.html}</div><script>

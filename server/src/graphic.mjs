@@ -128,18 +128,28 @@ function clockwork(fps) {
       pose();
     }
   };
+  // Whether the page itself paints the whole frame, so that nothing shines through.
+  const covers = () => {
+    const [root, body] = [document.documentElement, document.body].map((e) => getComputedStyle(e));
+    const bare = root.backgroundColor === 'rgba(0, 0, 0, 0)' && root.backgroundImage === 'none';
+    const faded = [root, body].some((s) => s.opacity !== '1' || s.filter !== 'none' || s.maskImage !== 'none' || s.clipPath !== 'none');
+    return !faded && /^rgb\(/.test((bare ? body : root).backgroundColor);
+  };
   // The frames at which the picture can differ from the one before.
   window.__scan = async (count) => {
     const began = RealDate.now();
     const frames = [];
     let before = null;
     let html = '';
+    let solid = true;
     for (let f = 0; f < count; f++) {
       if (RealDate.now() - began > 500 || hidden || document.querySelector('canvas,video,iframe,animate,animateTransform,animateMotion,animateColor,set')) {
         while (f < count) frames.push(f++);
+        solid &&= covers() && !driven && typeof window.seek !== 'function';
         break;
       }
       await window.__to(f);
+      solid &&= covers();
       changes += watch.takeRecords().length;
       // Often a script sets every frame what is already there; that is no change.
       if (changes) {
@@ -156,7 +166,7 @@ function clockwork(fps) {
       if (sign !== before) frames.push(f);
       before = sign;
     }
-    return frames;
+    return { frames, solid };
   };
 }
 
@@ -244,7 +254,7 @@ class Tab {
   async draw(film, frame) {
     if (this.film !== film) await this.load(film);
     await this.eval(`window.__to(${frame})`);
-    return (await this.send('Page.captureScreenshot', { format: 'png', optimizeForSpeed: true })).data;
+    return (await this.send('Page.captureScreenshot', { ...(film.solid ? { format: 'jpeg', quality: 95 } : { format: 'png' }), optimizeForSpeed: true })).data;
   }
 }
 
@@ -280,11 +290,23 @@ function rest() {
 }
 
 const open = (f) => !f.failed && f.next < f.frames.length && f.next - f.saved < 60;
+// Films that are drawn at the same time share the tabs evenly. A tab otherwise stays with its film,
+// as going to another one means loading that page.
+function pick(mine) {
+  const least = films.filter(open).sort((a, b) => a.hands - b.hands)[0];
+  return mine && open(mine) && mine.hands <= least.hands + 1 ? mine : least;
+}
 
 async function work(place, n) {
+  let film;
+  const take = (next) => {
+    if (film) film.hands--;
+    if (next) next.hands++;
+    return (film = next);
+  };
   try {
     place.tabs[n] ??= await Tab.open(place.browser);
-    for (let film; (film = films.find(open)); ) {
+    while (take(pick(film))) {
       const i = film.next++;
       try {
         film.take(i, await place.tabs[n].draw(film, film.frames[i]));
@@ -295,6 +317,7 @@ async function work(place, n) {
   } catch (e) {
     for (const f of films) f.fail(e);
   } finally {
+    take(null);
     place.busy.delete(n);
   }
 }
@@ -311,18 +334,18 @@ function hands() {
 
 /** Draw a page as a film and hand its frames over in order. */
 async function shoot({ url, W, H, fps, count, begin, take }) {
-  const film = { url, W, H, fps, frames: [], next: 0, saved: 0, waiting: new Map() };
+  const film = { url, W, H, fps, frames: [], next: 0, saved: 0, hands: 0, waiting: new Map() };
   const place = warm();
   await place.open;
   // One look through the whole film tells where nothing moves.
   const tab = await Tab.open(place.browser);
   try {
     await tab.load(film);
-    film.frames = await tab.eval(`window.__scan(${count})`);
+    Object.assign(film, await tab.eval(`window.__scan(${count})`));
   } finally {
     tab.send('Page.close').catch(() => {});
   }
-  begin(film.frames);
+  begin(film);
   let timer;
   try {
     await new Promise((resolve, reject) => {
@@ -338,8 +361,8 @@ async function shoot({ url, W, H, fps, count, begin, take }) {
         reject(e);
       };
       let handing = false;
-      film.take = async (i, png) => {
-        film.waiting.set(i, png);
+      film.take = async (i, picture) => {
+        film.waiting.set(i, picture);
         stuck();
         if (handing) return;
         handing = true;
@@ -402,8 +425,7 @@ export async function graphic(c, a, watch = () => {}) {
   fs.mkdirSync(dir, { recursive: true });
   const src = path.join(dir, 'graphic.html');
   fs.writeFileSync(src, page(html, W, H));
-  const out = freeName(mediaFolder(c), name || 'graphic', '.mov');
-  fs.writeFileSync(out, ''); // the name is taken: another graphic may be drawn at the same time
+  let out;
   let enc;
   let ended;
   let err = '';
@@ -413,35 +435,42 @@ export async function graphic(c, a, watch = () => {}) {
   try {
     await shoot({
       url: pathToFileURL(src).href, W, H, fps, count,
-      begin: (frames) => {
+      begin: ({ frames, solid }) => {
         times = holds(frames, count);
         total = frames.length;
+        out = freeName(mediaFolder(c), name || 'graphic', solid ? '.mp4' : '.mov');
+        fs.writeFileSync(out, ''); // the name is taken: another graphic may be drawn at the same time
         const rate = String(fps);
-        enc = spawn(tool(c.inst, 'ffmpeg'), ['-y', '-v', 'error', '-f', 'image2pipe', '-c:v', 'png', '-framerate', rate, '-i', '-', '-vf', `setpts=${times.times},fps=${rate},tpad=stop=-1:stop_mode=clone`, '-frames:v', String(count), '-c:v', 'qtrle', '-pix_fmt', 'argb', '-r', rate, out], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
+        const film = `setpts=${times.times},fps=${rate},tpad=stop=-1:stop_mode=clone`;
+        // See-through pictures need a format with transparency, and those are large.
+        const as = solid
+          ? ['-vf', `${film},scale=in_range=full:in_color_matrix=bt601:out_range=tv:out_color_matrix=bt709:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p`, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '14', '-g', '12', '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709']
+          : ['-vf', film, '-c:v', 'qtrle', '-pix_fmt', 'argb'];
+        enc = spawn(tool(c.inst, 'ffmpeg'), ['-y', '-v', 'error', '-f', 'image2pipe', '-c:v', solid ? 'mjpeg' : 'png', '-framerate', rate, '-i', '-', ...as, '-frames:v', String(count), '-r', rate, out], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
         enc.stderr.on('data', (d) => (err += d));
         enc.stdin.on('error', () => {});
         ended = new Promise((r) => enc.on('close', r));
         enc.on('error', () => {});
       },
-      take: async (png, i) => {
-        const data = Buffer.from(png, 'base64');
+      take: async (picture, i) => {
+        const data = Buffer.from(picture, 'base64');
         for (let n = 0; n < times.repeat[i]; n++) {
           if (!enc.stdin.write(data)) await Promise.race([new Promise((r) => enc.stdin.once('drain', r)), ended]);
         }
         if (enc.exitCode !== null) refuse(`The graphic could not be saved: ${err.trim().slice(-300)}`);
         const news = Date.now() - shown > 250;
         if (news) shown = Date.now();
-        watch((i + 1) / total, news ? png : undefined);
+        watch((i + 1) / total, news ? picture : undefined);
       },
     });
     enc.stdin.end();
     if ((await ended) !== 0) refuse(`The graphic could not be saved: ${err.trim().slice(-300)}`);
-    fs.copyFileSync(src, out.replace(/\.mov$/, '.html')); // so it can be changed later
+    fs.copyFileSync(src, out.replace(/\.\w+$/, '.html')); // so it can be changed later
     return { file: out, frames: count, drawn: total };
   } catch (e) {
     enc?.kill();
     await ended;
-    fs.rmSync(out, { force: true });
+    if (out) fs.rmSync(out, { force: true });
     throw e;
   } finally {
     fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }, () => {});
