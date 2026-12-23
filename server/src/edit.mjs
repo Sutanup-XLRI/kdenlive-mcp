@@ -9,8 +9,10 @@ import { animated, isAnimated } from './catalog.mjs';
 import { align, effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
 import { EASE } from './animate.mjs';
 import { claim } from './history.mjs';
+import { tool } from './launch.mjs';
 import { voices } from './listen.mjs';
 import { freeName, mediaFolder } from './look.mjs';
+import { balance, inWords, lookOf, lookOfClip } from './match.mjs';
 import { describeItem, describeTimeline, drop, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
 import { above } from './room.mjs';
 import { current, happened, stand } from './shifts.mjs';
@@ -579,11 +581,11 @@ export class Editor {
     }
   }
 
-  value(id, name, v, i, scene) {
+  value(id, name, v, i, scene, now = '') {
     if (!isKeyed(v)) {
       const plain = typeof v === 'boolean' ? (v ? '1' : '0') : String(v);
-      // Kdenlive ignores a bare number where it expects keyframes.
-      return isAnimated(this.c.inst.exe, id, name) && !plain.includes('=') ? `${scene.in}=${plain}` : plain;
+      // Kdenlive ignores a bare number where it expects keyframes. More settings have them in newer versions.
+      return (isAnimated(this.c.inst.exe, id, name) || /^\s*-?\d+[^\d=\s]?=/.test(now)) && !plain.includes('=') ? `${scene.in}=${plain}` : plain;
     }
     const keys = v.map(([t, x, ease]) => {
       if (ease !== undefined && !(ease in EASE)) refuse(`Unknown ease "${ease}". Choose from: ${Object.keys(EASE).join(', ')}.`);
@@ -636,7 +638,7 @@ export class Editor {
           if (o.remove) return scene.effects.splice(scene.effects.indexOf(e), 1);
           for (const [k, v] of Object.entries(o.set || {})) {
             if (!(k in e.props)) refuse(`${o.id} has no setting "${k}". It has: ${settings(e)}.`);
-            e.props[k] = this.value(o.id, k, v, i, scene);
+            e.props[k] = this.value(o.id, k, v, i, scene, e.props[k]);
           }
           if (o.on !== undefined) e.off = !o.on;
         });
@@ -650,6 +652,50 @@ export class Editor {
         if (!isKeyed(v) && Number.isFinite(want) && !(Math.abs(got - want) <= Math.abs(want) * 0.01 + 1e-3)) refuse(`${o.id}: Kdenlive turned ${k} ${v} into ${e.props[k]}; it is probably out of range.`);
       }
       if (!o.told) this.note(o.remove ? `removed ${o.id} from #${i.id} ${i.name}` : `${o.id} on ${i.tag}#${i.id}: ${settings(e)}${e.off ? ' (off)' : ''}`, i.id);
+    }
+  }
+
+  // --- by eye ----------------------------------------------------------------
+
+  /** The clips an op measures the picture of: [the example, ...the others]. */
+  eyesOn(o) {
+    if (o.like === undefined) refuse('match needs "like", the clip that looks right.');
+    const picture = (i) => (i.audioTrack ? i.partner : i) ?? refuse(`${i.name} on ${i.tag} has no picture.`);
+    const like = picture(this.clip(o.like));
+    const all = o.clip !== undefined ? list(o.clip).map((r) => picture(this.clip(r))) : o.track !== undefined ? list(o.track).flatMap((t) => this.track(t).items).filter((i) => i.binId && !i.audioTrack) : refuse('match needs "clip" or "track".');
+    return [like, ...new Set(all.filter((i) => i !== like))];
+  }
+
+  async measure(i) {
+    this.bin ??= (await readProject(this.c)).bin;
+    const b = this.bin.find((x) => x.id === String(i.binId));
+    if (!b || !/^(video|image)/.test(b.kind)) refuse(`${i.name} is a ${b?.kind ?? 'clip'}, not footage, so its colours are not measured.`);
+    return lookOfClip(tool(this.c.inst, 'ffmpeg'), i, b.file, b.kind === 'image', this.fps);
+  }
+
+  async measureAll(o) {
+    const clips = this.eyesOn(o);
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      for (let i; (i = clips.shift()); ) await this.measure(i);
+    }));
+  }
+
+  // Brightness, contrast and cast like another clip, with the effect the user would take for it.
+  async match(o) {
+    const [like, ...others] = this.eyesOn(o);
+    if (!others.length) refuse('There is no other clip to match.');
+    const wheels = (s) => s.effects.find((e) => e.attrs.id === 'lift_gamma_gain' && !e.off)?.props;
+    const p = wheels((await this.stack(like)).scene);
+    const grade = p && ['r', 'g', 'b'].map((c) => Object.fromEntries(['lift', 'gamma', 'gain'].map((k) => [k, parseKeys(p[`${k}_${c}`] ?? (k === 'lift' ? '0' : '1'))[0].v[0]])));
+    const want = lookOf(await this.measure(like), grade);
+    for (const i of others) {
+      const is = lookOf(await this.measure(i));
+      const b = balance(is, want, o.strength);
+      const round = (x) => Math.round(x * 1000) / 1000;
+      const set = Object.fromEntries(['r', 'g', 'b'].flatMap((c, n) => ['lift', 'gamma', 'gain'].map((k) => [`${k}_${c}`, round(b.grade[n][k])])));
+      await this.effect({ clip: i.id, id: 'lift_gamma_gain', set, told: true });
+      const row = (k) => `${k} ${['r', 'g', 'b'].map((c) => set[`${k}_${c}`]).join(' ')}`;
+      this.note(`${i.tag}#${i.id} ${i.name} like #${like.id}: ${inWords(is, b, o.strength !== undefined)}; ${row('lift')}, ${row('gamma')}, ${row('gain')}`, i.id);
     }
   }
 
@@ -683,7 +729,7 @@ const settings = (e) => Object.entries(e.props).filter(([k]) => !k.startsWith('k
 
 const afterwards = (o) => `${o.close === false ? ', leaving the gap' : ' and closed the gap'}${list(o.keep).length ? `; ${list(o.keep).join(', ')} runs on` : ''}`;
 
-const OPS = { place: 'place', cut: 'cut', trim: 'trim', move: 'move', delete: 'delete', remove: 'remove', gap: 'gap', slip: 'slip', speed: 'speed', fade: 'fade', crossfade: 'crossfade', enable: 'enable', track: 'track_set', marker: 'marker', animate: 'animate', transform: 'transform', effect: 'effect', volume: 'volume', duck: 'duck' };
+const OPS = { place: 'place', cut: 'cut', trim: 'trim', move: 'move', delete: 'delete', remove: 'remove', gap: 'gap', slip: 'slip', speed: 'speed', fade: 'fade', crossfade: 'crossfade', enable: 'enable', track: 'track_set', marker: 'marker', animate: 'animate', transform: 'transform', effect: 'effect', volume: 'volume', duck: 'duck', match: 'match' };
 
 // What the pointer says while an op is being done, and where it goes for it. Never raises: if an op
 // makes no sense, the op itself says so.
@@ -719,6 +765,10 @@ export function scene(ed, o) {
         return { at: { track: on(o.track), from: 0, to: 0 }, say: 'setting up the track' };
       case 'add_track':
         return { say: 'adding a track' };
+      case 'match': {
+        const [, ...clips] = ed.eyesOn(o);
+        return { at: { clips: clips.map((i) => i.id) }, say: `matching the colours of ${clips.length > 1 ? `${clips.length} clips` : short(clips[0]?.name ?? '')}` };
+      }
       default: {
         const clips = list(o.clip).map((r) => ed.clip(r));
         const name = clips.length > 1 ? `${clips.length} clips` : short(clips[0]?.name ?? '');
@@ -773,8 +823,11 @@ async function carryOut(ed, { ops, label, agent, quick }, me) {
   const total = steps.length + ops.reduce((n, o) => n + Math.max(0, list(o.do === 'cut' ? o.at : o.ranges).length - 1), 0);
   const speed = (n) => (quick ? 40 : Math.round(Math.min(240, Math.max(40, 1400 / n)) / (crew.othersWait() ? 2 : 1)));
   let pace = speed(total);
-  // Measuring sound takes a moment, and then it is known. Kdenlive does not have to stand still for it.
-  for (const o of ops) if (o.pauses || o.do === 'duck') await ed.hear(o).catch(() => {});
+  // Measuring takes a moment, and then it is known. Kdenlive does not have to stand still for it.
+  for (const o of ops) {
+    if (o.pauses || o.do === 'duck') await ed.hear(o).catch(() => {});
+    if (o.do === 'match') await ed.measureAll(o).catch(() => {});
+  }
 
   await c.request('transaction', { label: label || names.join(', '), agent }, 10000, 20000);
   try {

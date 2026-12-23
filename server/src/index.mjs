@@ -39,6 +39,7 @@ fade {clip, [in], [out]}   crossfade {clip, [length=1, 0 removes it], [side:"sta
 animate {clip, [in, out: left|right|top|bottom|fade|zoom|pop|spin, joined with "+"], [duration=0.5, out_duration], [ease: smooth|linear|fast|spring|bounce|soft], [zoom:{from=1,to=1.15,x,y (focus %), start, duration, ease}], [keys:[{t, x, y (px offset), scale, rotate, opacity 0-1, ease}]]}
 transform {clip, [scale, x, y (centre %), rotate, opacity]}  – resting size and place, e.g. picture-in-picture
 effect {clip|track, id, [set:{param: value | [[t, value, ease]]}], [remove], [on]}  – find ids and params with kdenlive find
+match {clip|[clips]|track, like: a clip that looks right, best of the same scene, [strength=0-1]}  – measures the pictures and evens out brightness, contrast and cast with lift_gamma_gain; then look
 volume {clip, db: number|[[t, db]]}   duck {clip|track: the music, under: track with the voice, [db=-12], [fade=0.4]}  – music goes down wherever somebody talks
 marker {at, text, [category 0-9], [delete]}   track {track, [name, lock, off]}   add_track {kind:"video"|"audio", [name, above|below: track]}
 place and title also take animate:{…}. keys/effect ease: linear|hold|soft|in|out|fast-in|fast-out|spring-in|spring|bounce-in|bounce.`;

@@ -44,7 +44,7 @@ function partsOf(id, base, who) {
 
 const TIMES = { place: ['at'], title: ['at'], cut: ['at'], trim: ['start', 'end'], move: ['at'], remove: ['from', 'to'], gap: ['at'], marker: ['at'] };
 // What can be done to all parts of a clip just as to the whole.
-const WHOLE = ['effect', 'enable', 'transform', 'volume', 'duck'];
+const WHOLE = ['effect', 'enable', 'transform', 'volume', 'duck', 'match'];
 const keyed = (o) => o.do === 'volume' ? Array.isArray(o.db) : o.do === 'effect' && Object.values(o.set ?? {}).some(Array.isArray);
 
 /** A time as somebody knows it, as it is now. What is not a time stays: "end", "playhead". */
@@ -84,6 +84,7 @@ export function current(ops, ed, base, who) {
     const is = { ...o };
     for (const f of TIMES[o.do] ?? []) if (o[f] !== undefined) is[f] = time(o[f], ['cut', 'gap'].includes(o.do) && typeof o.track === 'string' ? id(o.track) : undefined);
     if (o.ranges) is.ranges = time(o.ranges);
+    if (o.like !== undefined) is.like = [ref(o.like, true)].flat()[0];
     if (o.clip !== undefined && o.do !== 'place') {
       const refs = [o.clip].flat().flatMap((r) => ref(r, WHOLE.includes(o.do) && !keyed(o)));
       is.clip = Array.isArray(o.clip) || refs.length > 1 ? refs : refs[0];

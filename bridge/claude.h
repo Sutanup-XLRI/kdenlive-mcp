@@ -79,6 +79,8 @@ public:
     ~Claude() override { stop(); }
 
     bool running() const { return m_process; }
+    // Goes up with everything that is heard, and with every start.
+    int signs() const { return m_signs; }
 
     void start(const QString &exe, const QStringList &args, const QString &folder)
     {
@@ -126,6 +128,7 @@ public:
         m_out.clear();
         m_errors.clear();
         m_asked.clear();
+        ++m_signs;
         m_process = p;
         p->start(exe, args);
     }
@@ -186,6 +189,7 @@ private:
     QByteArray m_out;
     QByteArray m_errors;
     int m_count{0};
+    int m_signs{0};
     QHash<QString, std::function<void(const QJsonObject &, const QString &)>> m_asked;
 
     void write(const QJsonObject &o)
@@ -209,6 +213,7 @@ private:
     void read()
     {
         m_out += m_process->readAllStandardOutput();
+        ++m_signs;
         qsizetype from = 0;
         qsizetype nl;
         while (m_process && (nl = m_out.indexOf('\n', from)) >= 0) {

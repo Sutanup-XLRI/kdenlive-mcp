@@ -3,6 +3,7 @@ import test from 'node:test';
 import { animate } from '../server/src/animate.mjs';
 import { align, effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
 import { beat, divide, loudness, sounds } from '../server/src/listen.mjs';
+import { balance, graded, lookOf } from '../server/src/match.mjs';
 import { above, complete } from '../server/src/room.mjs';
 import { STYLE_NAMES, lengthOf, styled } from '../server/src/styles.mjs';
 import { fmt, stretch, toFrames } from '../server/src/time.mjs';
@@ -220,4 +221,30 @@ test('hearing: words and pauses, and the beat of music', () => {
   assert.ok(Math.abs(pace - 120) < 1, `${pace} per minute`);
   assert.ok(beats.length > 20 && beats.slice(1).every((b) => Math.abs(b - Math.round(b * 2) / 2) < 0.03), beats.join(' '));
   assert.equal(beat(Int16Array.from({ length: 12800 * 12 }, (_, n) => 9000 * Math.sin(n / 9))), null, 'a steady tone has no beat');
+});
+
+test('matching colours: a changed picture finds its way back, another one is left mostly alone', () => {
+  let seed = 7;
+  const chance = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  // A picture with a sky, a ground and somebody in it.
+  const scene = () => Float32Array.from(Array.from({ length: 4000 }, () => {
+    const [part, light] = [chance(), 0.75 + chance() * 0.5];
+    const [r, g, b] = part < 0.3 ? [0.55, 0.65, 0.75] : part < 0.8 ? [0.35, 0.3, 0.22] : [0.6, 0.42, 0.33];
+    return [r * light, g * light, b * light];
+  }).flat());
+  const [was, other] = [scene(), scene()];
+  const camera = [{ gain: 0.8, gamma: 0.9, lift: 0.02 }, { gain: 0.9, gamma: 0.95 }, { gain: 1.2, gamma: 1.05, lift: 0.04 }];
+  const px = other.map((x, n) => graded(x, camera[n % 3]));
+  const { grade, sure } = balance(lookOf(px), lookOf(was));
+  const back = lookOf(px, grade);
+  const off = (a, b) => ['r', 'g', 'b'].flatMap((c) => a[c].map((x, n) => Math.abs(x - b[c][n]) / 27)).reduce((s, x) => s + x);
+  assert.ok(off(lookOf(px), lookOf(was)) > 0.05 && off(back, lookOf(was)) < 0.015, `${off(lookOf(px), lookOf(was))} became ${off(back, lookOf(was))}`);
+  assert.ok(sure > 0.9, `${sure}`);
+  // A sheet of orange paper is not a grey one in bad light.
+  const paper = Float32Array.from(Array.from({ length: 4000 }, () => [0.95, 0.6, 0.3].map((x) => x * (0.95 + chance() * 0.1))).flat());
+  const b = balance(lookOf(paper), lookOf(was));
+  assert.ok(b.sure < 0.5, `${b.sure}`);
+  const now = lookOf(paper, b.grade);
+  assert.ok(now.r[4] > now.g[4] * 1.25 && now.g[4] > now.b[4] * 1.4, 'it stays orange');
+  assert.deepEqual(balance(lookOf(was), lookOf(was)).grade.map((g) => Object.values(g).map((x) => +x.toFixed(3))), [[0, 1, 1], [0, 1, 1], [0, 1, 1]]);
 });

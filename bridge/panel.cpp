@@ -1088,6 +1088,7 @@ private:
                 content << QJsonObject{{s("type"), s("text")}, {s("text"), s("<kdenlive-now>\n") + aside.trimmed() + s("\n</kdenlive-now>")}};
             }
             m_claude.say(content, w.id);
+            expect(20000);
             deliver();
         };
         if (command || !m_crew) {
@@ -1199,7 +1200,37 @@ private:
         // What the user wrote since then stays, and is what Claude goes on with.
         m_stopping = true;
         m_claude.ask({{s("subtype"), s("interrupt")}});
+        expect(8000);
         status(s("Stopping…"));
+    }
+
+    // Claude Code confirms a message and a stop at once. If not a word comes back, the connection to
+    // it is broken. Then it is ended, and the next message starts it again in the same chat.
+    void expect(int patience)
+    {
+        QTimer::singleShot(patience, this, [this, signs = m_claude.signs()]() {
+            if (!m_claude.running() || m_claude.signs() != signs) {
+                return;
+            }
+            const bool wanted = m_stopping;
+            const QString words = m_unanswered.isEmpty() ? QString() : m_unanswered.last().text;
+            m_claude.stop();
+            m_ready = false;
+            m_running = false;
+            m_stopping = false;
+            m_outbox.clear();
+            closeAll(false);
+            setBusy(false);
+            if (wanted) {
+                add(new Rule(s("Stopped"), page()));
+                return;
+            }
+            note(s("Claude does not answer any more. Send your message again: that starts it again, and it still knows this chat."), QString(), nullptr, true);
+            if (m_composer->input->toPlainText().isEmpty()) {
+                m_composer->input->setPlainText(words);
+                m_composer->input->moveCursor(QTextCursor::End);
+            }
+        });
     }
 
     // The process has gone. While a message waits for its answer, that needs an explanation.

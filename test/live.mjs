@@ -173,6 +173,17 @@ if (part === 'all' || part === 'edits') {
     await good('edit', edit('fx gone', { do: 'effect', clip: 'V1@1', id: 'avfilter.gblur', remove: true }), /removed/);
     await good('kdenlive', { do: 'find', text: 'avfilter.gblur' }, /av\.sigma .*keyframes ok/);
   });
+  await check('colour wheels, and matching the colours of clips', async () => {
+    const before = await state();
+    const shot = (name, more) => make(name, ['-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=4', '-vf', `eq=saturation=0.4${more}`, '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p']);
+    await good('edit', edit('place', { do: 'place', file: shot('good.mp4', ''), track: 'V1', at: 60 }, { do: 'place', file: shot('dark and blue.mp4', ':brightness=-0.15,colorbalance=bm=.2'), track: 'V1', at: 64 }));
+    await good('edit', edit('wheels', { do: 'effect', clip: 'V1@61', id: 'lift_gamma_gain', set: { gain_r: 1.5, gamma_b: 0.9 } }), /gain_r=0=1\.5/, /gamma_b=0=0\.9/);
+    await good('kdenlive', { do: 'undo' });
+    await good('edit', edit('match', { do: 'match', track: 'V1', like: 'V1@61' }), /dark and blue\.mp4 like #\d+: brighter by \d+.*less blue by \d+.*gain 1\./);
+    await bad('edit', edit('x', { do: 'match', clip: 'V2@6', like: 'A2@1' }), /has no picture.*unchanged/s);
+    await good('kdenlive', { do: 'undo', steps: 2 });
+    assert.equal(await state(), before);
+  });
   await check('tracks: add, name, hide, mute, lock', async () => {
     await good('edit', edit('track', { do: 'add_track', kind: 'video', name: 'Graphics' }, { do: 'place', clip: 'b-roll.mp4', track: 'Graphics', at: 1, length: 2, only: 'video' }), /added track V3 "Graphics"/);
     await good('edit', edit('track', { do: 'track', track: 'A2', name: 'Music', off: true }, { do: 'track', track: 'V3', off: true, lock: true }), /A2 "Music" muted/, /V3 "Graphics" locked hidden/);
