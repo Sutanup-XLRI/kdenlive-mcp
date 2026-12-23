@@ -14,14 +14,20 @@
 //
 // It uses public Qt API only, so one binary serves several Kdenlive releases.
 
+#include <QAbstractButton>
 #include <QAbstractItemModel>
+#include <QAbstractProxyModel>
 #include <QAction>
 #include <QApplication>
 #include <QBuffer>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QColor>
+#include <QComboBox>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDockWidget>
+#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -31,11 +37,15 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMainWindow>
 #include <QMetaMethod>
 #include <QMimeData>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPoint>
 #include <QPointer>
 #include <QPushButton>
 #include <QQmlContext>
@@ -43,19 +53,17 @@
 #include <QQmlExpression>
 #include <QQuickItem>
 #include <QQuickWidget>
+#include <QRadioButton>
+#include <QSpinBox>
 #include <QStatusBar>
 #include <QTimer>
+#include <QToolBar>
 #include <QToolButton>
 #include <QTreeView>
-#include <QAbstractProxyModel>
 #include <QUndoGroup>
 #include <QUndoStack>
 #include <QUndoView>
-#include <QPainter>
-#include <QPainterPath>
-#include <QToolBar>
 #include <QUrl>
-#include <QPoint>
 
 #include <functional>
 #include <memory>
@@ -581,6 +589,21 @@ static QMimeData *copyMime(const QMimeData *src)
 
 // ---------------------------------------------------------------- windows and dialogs
 
+// The property that holds what the user entered in a form field; null for anything else.
+static const char *fieldProperty(QWidget *w)
+{
+    if (qobject_cast<QComboBox *>(w)) {
+        return "currentText";
+    }
+    if (qobject_cast<QCheckBox *>(w) || qobject_cast<QRadioButton *>(w)) {
+        return "checked";
+    }
+    if (qobject_cast<QSpinBox *>(w) || qobject_cast<QDoubleSpinBox *>(w)) {
+        return "value";
+    }
+    return qobject_cast<QLineEdit *>(w) ? "text" : nullptr;
+}
+
 static QJsonObject describeDialog(QWidget *w)
 {
     QJsonObject o{{QStringLiteral("title"), w->windowTitle()}, {QStringLiteral("class"), QString::fromLatin1(w->metaObject()->className())}};
@@ -599,7 +622,28 @@ static QJsonObject describeDialog(QWidget *w)
             buttons.append(t.remove(QLatin1Char('&')));
         }
     }
+    QJsonArray fields;
+    const auto children = w->findChildren<QWidget *>();
+    for (QWidget *c : children) {
+        const char *property = c->isVisible() && c->isEnabled() ? fieldProperty(c) : nullptr;
+        if (!property || c->objectName().isEmpty() || c->objectName().startsWith(QLatin1String("qt_"))) {
+            continue;
+        }
+        QJsonObject f{{QStringLiteral("name"), c->objectName()}, {QStringLiteral("value"), QJsonValue::fromVariant(c->property(property))}};
+        if (auto *b = qobject_cast<QAbstractButton *>(c)) {
+            f.insert(QStringLiteral("label"), b->text().remove(QLatin1Char('&')));
+        }
+        if (auto *combo = qobject_cast<QComboBox *>(c)) {
+            QJsonArray options;
+            for (int i = 0; i < qMin(combo->count(), 40); ++i) {
+                options.append(combo->itemText(i));
+            }
+            f.insert(QStringLiteral("options"), options);
+        }
+        fields.append(f);
+    }
     o.insert(QStringLiteral("text"), text);
+    o.insert(QStringLiteral("fields"), fields);
     o.insert(QStringLiteral("buttons"), buttons);
     return o;
 }
@@ -1066,7 +1110,7 @@ private:
 
     void guard(const QString &method)
     {
-        static const QStringList always{QStringLiteral("ping"), QStringLiteral("dialog"), QStringLiteral("dialog_click")};
+        static const QStringList always{QStringLiteral("ping"), QStringLiteral("dialog"), QStringLiteral("dialog_click"), QStringLiteral("dialog_set")};
         if (always.contains(method)) {
             return;
         }
@@ -1119,6 +1163,9 @@ private:
         }
         if (method == QLatin1String("dialog_click")) {
             return clickDialog(p.value(QStringLiteral("button")).toString());
+        }
+        if (method == QLatin1String("dialog_set")) {
+            return setDialogField(p.value(QStringLiteral("name")).toString(), p.value(QStringLiteral("value")));
         }
         if (method == QLatin1String("screenshot")) {
             return screenshot(p);
@@ -1425,22 +1472,55 @@ private:
         return dumpModel(m, QModelIndex(), roles, p.value(QStringLiteral("depth")).toInt(0));
     }
 
-    static QJsonValue clickDialog(const QString &button)
+    static QWidget *requireDialog()
     {
         QWidget *w = QApplication::activeModalWidget();
         if (!w) {
             fail(QStringLiteral("no_dialog"), QStringLiteral("No dialog is open in Kdenlive."));
         }
+        return w;
+    }
+
+    // Press a button by its text, or "@ok" for the accepting one whatever the language.
+    static QJsonValue clickDialog(const QString &button)
+    {
+        QWidget *w = requireDialog();
         const auto pbs = w->findChildren<QPushButton *>();
         for (QPushButton *b : pbs) {
             QString t = b->text();
             t.remove(QLatin1Char('&'));
-            if (b->isVisible() && b->isEnabled() && t.compare(button, Qt::CaseInsensitive) == 0) {
+            auto *box = qobject_cast<QDialogButtonBox *>(b->parentWidget());
+            const bool hit = button == QLatin1String("@ok") ? box && box->buttonRole(b) == QDialogButtonBox::AcceptRole
+                                                            : t.compare(button, Qt::CaseInsensitive) == 0;
+            if (hit && b->isVisible() && b->isEnabled()) {
                 QTimer::singleShot(0, b, [b]() { b->click(); });
                 return true;
             }
         }
         fail(QStringLiteral("no_button"), QStringLiteral("The dialog has no button '%1'.").arg(button));
+    }
+
+    static QJsonValue setDialogField(const QString &name, const QJsonValue &value)
+    {
+        QWidget *w = requireDialog();
+        const auto fields = w->findChildren<QWidget *>(name);
+        for (QWidget *f : fields) {
+            const char *property = fieldProperty(f);
+            if (!property) {
+                continue;
+            }
+            if (auto *combo = qobject_cast<QComboBox *>(f)) {
+                const int i = value.isDouble() ? value.toInt() : combo->findText(value.toString());
+                if (i < 0 || i >= combo->count()) {
+                    fail(QStringLiteral("no_option"), QStringLiteral("'%1' is not one of the choices.").arg(value.toVariant().toString()));
+                }
+                combo->setCurrentIndex(i);
+            } else if (!f->setProperty(property, value.toVariant())) {
+                fail(QStringLiteral("bad_value"), QStringLiteral("The field '%1' does not take that value.").arg(name));
+            }
+            return QJsonValue::fromVariant(f->property(property));
+        }
+        fail(QStringLiteral("no_field"), QStringLiteral("The dialog has no field '%1'.").arg(name));
     }
 
     static QJsonObject imageReply(QImage img, const QJsonObject &p)

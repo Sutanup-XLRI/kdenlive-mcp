@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { animate } from '../server/src/animate.mjs';
+import { parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
+import { fmt, toFrames } from '../server/src/time.mjs';
+import { titleXml } from '../server/src/title.mjs';
+
+const clip = (o = {}) => ({ in: 50, length: 100, W: 1920, H: 1080, frames: (t) => toFrames(t, 25), asSeconds: (f) => f / 25, ...o });
+
+test('times', () => {
+  for (const [v, f] of [[4, 100], ['4', 100], ['0:04', 100], ['1:02.5', 1563], ['0:47:50', 71750], ['00:00:04:12', 112], ['120f', 120], ['-0:02', -50]]) assert.equal(toFrames(v, 25), f, String(v));
+  assert.throws(() => toFrames('soon', 25));
+  assert.equal(fmt(1563, 25), '1:02.52');
+  assert.equal(fmt(71750, 25), '47:50');
+  assert.equal(fmt(150000, 25), '1:40:00');
+  // every frame survives being printed and read back
+  for (const fps of [23.976, 25, 29.97, 50, 60]) for (let f = 0; f < 20000; f += 7) assert.equal(toFrames(fmt(f, fps), fps), f, `${f}@${fps}`);
+});
+
+test('slide in and fade out keep the resting place', () => {
+  const r = animate({}, clip(), { in: 'left', out: 'fade', duration: 1 });
+  assert.equal(r.rect, '50h=-1920 0 1920 1080 1;75=0 0 1920 1080 1;124g=0 0 1920 1080 1;149=0 0 1920 1080 0');
+  assert.equal(r.rotation, '50h=0;75=0;124g=0;149=0');
+});
+
+test('an entrance respects picture-in-picture', () => {
+  const pip = animate({}, clip(), { rest: { x: 80, y: 20, scale: 0.25 } });
+  assert.equal(pip.rect, '50=1296 81 480 270 1');
+  const r = animate(pip, clip(), { in: 'right', ease: 'bounce' });
+  assert.equal(r.rect, '50C=1920 81 480 270 1;63=1296 81 480 270 1');
+});
+
+test('zoom towards a point, then leave', () => {
+  const r = animate({}, clip(), { zoom: { from: 1, to: 2, x: 0, y: 0 } });
+  assert.equal(r.rect, '50=0 0 1920 1080 1;149=0 0 3840 2160 1');
+  const both = animate(r, clip(), { out: 'fade', out_duration: 1 });
+  assert.equal(parseKeys(both.rect).at(-1).v[4], 0);
+  assert.equal(parseKeys(both.rect)[0].f, 50);
+});
+
+test('free keys carry unset values on', () => {
+  const r = animate({}, clip(), { keys: [{ t: 0, x: -200 }, { t: 1, x: 0, rotate: 90, ease: 'spring' }, { t: 2, scale: 0.5 }] });
+  assert.equal(r.rect, '50$=-200 0 1920 1080 1;75z=0 0 1920 1080 1;100$=480 270 960 540 1');
+  assert.equal(r.rotation, '50$=0;75z=90;100$=90');
+});
+
+test('keys never leave the clip', () => {
+  const r = animate({}, clip({ length: 5 }), { in: 'pop', out: 'left', duration: 3 });
+  for (const k of parseKeys(r.rect)) assert.ok(k.f >= 50 && k.f <= 54);
+  const f = parseKeys(r.rect).map((k) => k.f);
+  assert.deepEqual(f, [...new Set(f)].sort((a, b) => a - b));
+  assert.throws(() => animate({}, clip(), { in: 'sideways' }), /Unknown move/);
+});
+
+test('effect stack round trip', () => {
+  const xml = '<kdenlive-scene mainClip="8">\n <clip binid="5" id="8" in="50" out="149"><effects parentIn="50"><effect id="a" in="1" out="2"><property name="x">1 &amp; 2</property><property name="e"/></effect></effects></clip></kdenlive-scene>';
+  const s = parseScene(xml);
+  assert.deepEqual(s, { in: 50, out: 149, effects: [{ attrs: { id: 'a', in: '1', out: '2' }, props: { x: '1 & 2', e: '' } }] });
+  assert.deepEqual(parseScene(writeScene(xml, s)), s);
+  const none = parseScene(xml.replace(/<effects[\s\S]*<\/effects>/, '<effects parentIn="50"/>'));
+  assert.deepEqual(none.effects, []);
+});
+
+test('title text is escaped', () => {
+  const x = titleXml({ text: 'Tom & "Jerry" <3\nline two' }, { W: 1920, H: 1080, frames: 100 });
+  assert.match(x, /Tom &amp; &quot;Jerry&quot; &lt;3\nline two/);
+  assert.throws(() => titleXml({ text: 'x', color: 'reddish' }, { W: 1, H: 1, frames: 1 }), /not a colour/);
+});

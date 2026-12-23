@@ -1,0 +1,575 @@
+// The edits. Each works on the live timeline, checks what Kdenlive really did, and raises if
+// that is not what was asked; the caller then puts everything back.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { animate } from './animate.mjs';
+import { KdenliveError } from './bridge.mjs';
+import { isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
+import { EASE } from './animate.mjs';
+import { scratch } from './launch.mjs';
+import { describeItem, projectInfo, readProject, readTimeline } from './project.mjs';
+import { fmt, toFrames } from './time.mjs';
+import { titleXml } from './title.mjs';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const refuse = (m) => {
+  throw new KdenliveError('refused', m);
+};
+const list = (v) => (v === undefined ? [] : Array.isArray(v) ? v : [v]);
+const samePath = (a, b) => path.normalize(a).replace(/\\/g, '/').toLowerCase() === path.normalize(b).replace(/\\/g, '/').toLowerCase();
+
+export class Editor {
+  constructor(c, info) {
+    this.c = c;
+    Object.assign(this, info);
+    this.touched = new Set();
+    this.lines = [];
+  }
+
+  static async on(c) {
+    return new Editor(c, await projectInfo(c));
+  }
+
+  t = (v) => toFrames(v, this.fps);
+  show = (f) => fmt(f, this.fps);
+
+  async read() {
+    this.tl = await readTimeline(this.c);
+    return this.tl;
+  }
+
+  track(ref) {
+    const s = String(ref);
+    const t = this.tl.tracks.find((x) => x.tag?.toLowerCase() === s.toLowerCase()) || this.tl.tracks.find((x) => x.name && x.name.toLowerCase() === s.toLowerCase());
+    if (!t) refuse(`There is no track "${ref}". Tracks: ${this.tl.tracks.map((x) => x.tag + (x.name ? ` "${x.name}"` : '')).join(', ')}.`);
+    return t;
+  }
+
+  // A clip is named by id (8 or "#8") or by place ("V1@12.5"). "last" is the one placed most recently.
+  clip(ref) {
+    const s = String(ref).trim();
+    if (s === 'last') {
+      const i = this.tl.items.find((x) => x.id === this.last);
+      return i || refuse('Nothing has been placed in this edit yet, so "last" means nothing.');
+    }
+    const at = s.match(/^([^@]+)@(.+)$/);
+    if (at) {
+      const t = this.track(at[1].trim());
+      const f = this.t(at[2]);
+      return t.items.find((i) => i.start <= f && f < i.end) || refuse(`There is no clip on ${t.tag} at ${this.show(f)}.`);
+    }
+    const id = parseInt(s.replace(/^#/, ''), 10);
+    return this.tl.items.find((i) => i.id === id) || refuse(`There is no clip #${s.replace(/^#/, '')} in the timeline (ids change after cuts and undo; look again).`);
+  }
+
+  call(object, name, ...args) {
+    return this.c.call(object, name, ...args);
+  }
+
+  note(line, ...ids) {
+    this.lines.push(line);
+    for (const i of ids) this.touched.add(i);
+  }
+
+  // --- media -----------------------------------------------------------------
+
+  // Bring files into the bin and wait until Kdenlive has read them. Happens before the edit opens.
+  async bring(files) {
+    let { bin } = await readProject(this.c);
+    const ids = {};
+    for (const f of files) {
+      const hit = bin.find((b) => b.file && samePath(b.file, f));
+      if (hit) {
+        ids[f] = hit;
+        continue;
+      }
+      if (!path.isAbsolute(f) || !fs.existsSync(f)) refuse(`There is no file at ${f}. Give the full path.`);
+      const known = new Set(bin.map((b) => b.id));
+      await this.call('mainwindow', 'addProjectClip', f, '-1');
+      const title = /\.kdenlivetitle$/i.test(f);
+      const until = Date.now() + 25000;
+      let got;
+      while (!got) {
+        await sleep(200);
+        bin = (await readProject(this.c)).bin;
+        got = bin.find((b) => !known.has(b.id) && (title ? b.kind === 'title' : samePath(b.file, f)) && b.length > 0);
+        if (!got && Date.now() > until) refuse(`Kdenlive did not take in ${path.basename(f)}. It may not be able to read this file.`);
+      }
+      ids[f] = got;
+    }
+    this.bin = bin;
+    return ids;
+  }
+
+  async source(ref) {
+    this.bin ??= (await readProject(this.c)).bin;
+    const s = String(ref);
+    const low = s.toLowerCase();
+    const hits = [this.bin.filter((b) => b.id === s), this.bin.filter((b) => b.name.toLowerCase() === low || (b.file && samePath(b.file, s))), this.bin.filter((b) => b.name.toLowerCase().includes(low))].find((h) => h.length);
+    if (!hits) refuse(`There is no clip "${ref}" in the project bin.`);
+    if (hits.length > 1) refuse(`"${ref}" could be ${hits.slice(0, 6).map((b) => `${b.id}: ${b.name}`).join(', ')}. Use the number.`);
+    return hits[0];
+  }
+
+  // --- the operations --------------------------------------------------------
+
+  async place(o) {
+    const src = await this.source(o.clip);
+    const t = this.track(o.track ?? (src.kind === 'audio' ? 'A1' : 'V1'));
+    const from = o.in !== undefined ? this.t(o.in) : 0;
+    const still = ['image', 'title', 'color', 'colour'].includes(src.kind) || !['video', 'audio', 'video+audio', 'sequence'].includes(src.kind);
+    let len = o.length !== undefined ? this.t(o.length) : (o.out !== undefined ? this.t(o.out) : src.length) - from;
+    if (!still && from + len > src.length) refuse(`${src.name} is only ${this.show(src.length)} long.`);
+    if (len < 1) refuse('The clip would have no length.');
+    const at = o.at === 'end' ? Math.max(0, ...t.items.map((i) => i.end)) : this.t(o.at ?? 0);
+    if (o.room === 'push') await this.space(at, len, undefined);
+    if (o.room === 'replace') await this.clear([t], at, at + len);
+    const mode = o.only === 'video' ? 'V' : o.only === 'audio' || (t.audio && src.kind === 'video+audio') ? 'A' : '';
+    const whole = still && len <= src.length;
+    const spec = `${mode}${src.id}` + (still && !whole ? '' : `/${from}/${from + len - 1}`);
+    const id = await this.call('timeline', 'insertClip', t.id, at, spec, true, true, false);
+    if (!(id > -1)) {
+      const there = this.tl.tracks.find((x) => x.id === t.id).items.filter((i) => i.start < at + len && i.end > at);
+      refuse(`${src.name} does not fit on ${t.tag} at ${this.show(at)}` + (there.length ? `: ${there.map((i) => describeItem(i, this.fps)).join('; ')} is in the way. Use another track, or room:"push" or "replace".` : ' (is its track, or the matching audio track, locked or occupied?).'));
+    }
+    if (still && !whole) await this.call('model', 'requestItemResize', id, len, true, true, -1, true);
+    await this.read();
+    const i = this.clip(id);
+    if (i.start !== at || i.duration !== len) refuse(`${src.name} would have landed at ${this.show(i.start)}–${this.show(i.end)} instead of ${this.show(at)}–${this.show(at + len)}; something is in the way on ${t.tag}.`);
+    this.last = id;
+    this.note(`placed ${describeItem(i, this.fps, { lane: true })}`, id);
+  }
+
+  async cutAt(f, tracks) {
+    for (const t of tracks) {
+      const now = this.tl.tracks.find((x) => x.id === t.id);
+      const i = now.items.find((x) => x.start < f && f < x.end);
+      if (!i || now.locked) continue;
+      await this.call('timeline', 'requestClipCut', i.id, f);
+      await this.read();
+      if (!this.tl.tracks.find((x) => x.id === t.id).items.some((x) => x.start === f)) refuse(`Kdenlive would not cut ${i.name} at ${this.show(f)}.`);
+    }
+  }
+
+  async cut(o) {
+    const times = list(o.at);
+    if (!times.length) refuse('cut needs "at".');
+    for (const v of times) {
+      const f = this.t(v);
+      const tracks = o.clip !== undefined ? [this.tl.tracks.find((t) => t.id === this.clip(o.clip).track)] : o.track !== undefined ? list(o.track).map((x) => this.track(x)) : this.tl.tracks;
+      const before = this.tl.items.length;
+      await this.cutAt(f, tracks);
+      if (this.tl.items.length === before) refuse(`There is nothing to cut at ${this.show(f)}.`);
+      const right = this.tl.items.filter((i) => i.start === f);
+      this.note(`cut at ${this.show(f)}: right-hand parts ${right.map((i) => `${i.tag}#${i.id}`).join(' ')}`, ...right.map((i) => i.id));
+    }
+  }
+
+  // Move everything from a point on. No track means all of them, markers included.
+  async shift(from, by, track) {
+    if (!by) return;
+    const tid = track ? track.id : -1;
+    const later = this.tl.items.filter((i) => i.start >= from && (!track || i.track === track.id));
+    if (!later.length) return;
+    const first = await this.call('timeline', 'requestSpacerStartOperation', tid, from);
+    if (!(first > -1)) refuse(`Kdenlive could not pick up the clips after ${this.show(from)}.`);
+    const pos = await this.call('model', 'getItemPosition', first);
+    const ok = await this.call('timeline', 'requestSpacerEndOperation', first, pos, pos + by, tid, [], track ? -1 : from);
+    if (!ok) refuse(`The clips after ${this.show(from)} cannot move by ${this.show(by)}; something is in the way or locked.`);
+    const want = new Map(later.map((i) => [i.id, i.start + by]));
+    await this.read();
+    for (const i of this.tl.items) if (want.has(i.id) && i.start !== want.get(i.id)) refuse(`${i.name} on ${i.tag} did not move along; its track may be locked.`);
+  }
+
+  async space(at, len, track) {
+    await this.cutAt(at, track ? [track] : this.tl.tracks);
+    await this.shift(at, len, track);
+  }
+
+  async clear(tracks, from, to) {
+    await this.cutAt(from, tracks);
+    await this.cutAt(to, tracks);
+    for (;;) {
+      const i = this.tl.tracks.filter((t) => !t.locked && tracks.some((x) => x.id === t.id)).flatMap((t) => t.items).find((x) => x.start >= from && x.end <= to);
+      if (!i) return;
+      if (!(await this.call('model', 'requestItemDeletion', i.id, true))) refuse(`Kdenlive would not delete ${i.name}.`);
+      await this.read();
+    }
+  }
+
+  async gap(o) {
+    const at = this.t(o.at);
+    const len = this.t(o.length);
+    if (!(len > 0)) refuse('gap needs a length.');
+    const track = o.track !== undefined ? this.track(o.track) : undefined;
+    await this.space(at, len, track);
+    this.note(`opened ${this.show(len)} at ${this.show(at)}${track ? ` on ${track.tag}` : ' on all tracks'}`);
+  }
+
+  async remove(o) {
+    const from = this.t(o.from);
+    const to = this.t(o.to);
+    if (!(to > from)) refuse('remove needs from < to.');
+    const locked = this.tl.tracks.filter((t) => t.locked && t.items.some((i) => i.end > from));
+    if (locked.length && o.close !== false) refuse(`${locked.map((t) => t.tag).join(', ')} is locked and would go out of sync. Unlock it first.`);
+    await this.clear(this.tl.tracks, from, to);
+    if (o.close !== false) await this.shift(to, from - to);
+    this.note(`removed ${this.show(from)}–${this.show(to)}${o.close === false ? ', leaving the gap' : ' and closed the gap'}`);
+  }
+
+  async delete(o) {
+    const items = list(o.clip).map((r) => this.clip(r)).sort((a, b) => b.start - a.start);
+    if (!items.length) refuse('delete needs "clip".');
+    for (const i of items) {
+      if (!this.tl.items.some((x) => x.id === i.id)) continue; // went together with its partner
+      if (!(await this.call('model', 'requestItemDeletion', i.id, true))) refuse(`Kdenlive would not delete ${i.name}; its track may be locked.`);
+      await this.read();
+      if (this.tl.items.some((x) => x.id === i.id)) refuse(`${i.name} is still there.`);
+      if (o.ripple) await this.shift(i.end, -i.duration, this.tl.tracks.find((t) => t.id === i.track));
+      this.note(`deleted ${i.name} ${this.show(i.start)}–${this.show(i.end)} on ${i.tag}${o.ripple ? ', later clips moved up' : ''}`);
+    }
+  }
+
+  async move(o) {
+    const i = this.clip(o.clip);
+    const t = o.track !== undefined ? this.track(o.track) : this.tl.tracks.find((x) => x.id === i.track);
+    const at = o.at !== undefined ? this.t(o.at) : i.start + this.t(o.by ?? 0);
+    const kind = (await this.call('model', 'isClip', i.id)) ? 'requestClipMove' : 'requestCompositionMove';
+    const ok = kind === 'requestClipMove' ? await this.call('model', kind, i.id, t.id, at, true, true, true) : await this.call('model', kind, i.id, t.id, at, true, true);
+    await this.read();
+    const now = this.clip(i.id);
+    if (!ok || now.start !== at || now.track !== t.id) refuse(`${i.name} cannot move to ${t.tag} ${this.show(at)}; there is a clip in the way or a track is locked.`);
+    this.note(`moved ${describeItem(now, this.fps, { lane: true })}`, i.id);
+  }
+
+  async trim(o) {
+    let i = this.clip(o.clip);
+    const track = this.tl.tracks.find((x) => x.id === i.track);
+    const size = async (len, right) => {
+      const got = await this.call('model', 'requestItemResize', i.id, len, right, true, -1, false);
+      await this.read();
+      i = this.clip(i.id);
+      if (got !== len || i.duration !== len) refuse(`${i.name} cannot be made ${this.show(len)} long there: it runs out of footage or meets another clip.`);
+    };
+    if (o.end !== undefined) {
+      const was = i.end;
+      const end = this.t(o.end);
+      if (end <= i.start) refuse('The end would come before the start.');
+      if (o.ripple && end > was) await this.shift(was, end - was, track);
+      await size(end - i.start, true);
+      if (o.ripple && end < was) await this.shift(was, end - was, track);
+    }
+    if (o.start !== undefined) {
+      const was = i.start;
+      const start = this.t(o.start);
+      if (start >= i.end) refuse('The start would come after the end.');
+      await size(i.end - start, false);
+      if (o.ripple) await this.shift(start, was - start, track);
+      i = this.clip(i.id);
+    }
+    this.note(`trimmed ${describeItem(i, this.fps, { lane: true })}`, i.id);
+  }
+
+  async slip(o) {
+    const i = this.clip(o.clip);
+    const by = this.t(o.by);
+    await this.call('model', 'requestClipSlip', i.id, -by, true, false);
+    await this.read();
+    const now = this.clip(i.id);
+    if (now.in !== i.in + by) refuse(`${i.name} does not have enough footage to slip by ${this.show(by)}.`);
+    this.note(`slipped ${describeItem(now, this.fps, { lane: true })}`, i.id);
+  }
+
+  async speed(o) {
+    const i = this.clip(o.clip);
+    if (!(Math.abs(o.percent) >= 1)) refuse('speed needs a percent, e.g. 50 for half speed, -100 for reverse.');
+    const ok = await this.call('model', 'requestClipTimeWarp', i.id, o.percent, o.keep_pitch !== false, true);
+    await this.read();
+    const now = this.clip(i.id);
+    if (!ok || Math.abs(now.speed - o.percent / 100) > 1e-3) refuse(`${i.name} cannot run at ${o.percent}%: there is not enough room after it on ${i.tag}. Move the next clips first (gap).`);
+    this.note(`speed ${describeItem(now, this.fps, { lane: true })}`, i.id);
+  }
+
+  async fade(o) {
+    const i = this.clip(o.clip);
+    const both = [i, ...(i.partner && o.only === undefined ? [i.partner] : [])];
+    for (const x of both) {
+      for (const [key, kind, role] of [['in', 'fadein', 'fadeIn'], ['out', 'fadeout', 'fadeOut']]) {
+        if (o[key] === undefined) continue;
+        const len = this.t(o[key]);
+        if (len > x.duration) refuse(`The fade is longer than ${x.name}.`);
+        const had = x[role] > 0 ? x[role] : 0;
+        if (len !== had) await this.call('timeline', 'adjustFade', x.id, kind, len, had);
+      }
+    }
+    await this.read();
+    const now = this.clip(i.id);
+    this.note(`faded ${describeItem(now, this.fps, { lane: true })}`, i.id);
+  }
+
+  async crossfade(o) {
+    let i = this.clip(o.clip);
+    const track = () => this.tl.tracks.find((x) => x.id === i.track);
+    if (o.side === 'end') {
+      const next = track().items.find((x) => x.start === i.end);
+      i = next || refuse(`No clip touches the end of ${i.name}, so there is nothing to cross-fade to.`);
+    }
+    if (!i.mixDuration && !track().items.some((x) => x.end === i.start)) refuse(`No clip touches the start of ${i.name}, so there is nothing to cross-fade from.`);
+    const len = this.t(o.length ?? 1);
+    if (!i.mixDuration) await this.call('timeline', 'mixClip', i.id, -1);
+    await this.read();
+    if (!(this.clip(i.id).mixDuration > 0)) refuse('Kdenlive could not cross-fade these clips: they need spare footage beyond the cut.');
+    for (const x of [this.clip(i.id), ...(this.clip(i.id).partner ? [this.clip(i.id).partner] : [])]) if (x.mixDuration !== len) await this.call('timeline', 'resizeMix', x.id, len, 3, -1);
+    await this.read();
+    const now = this.clip(i.id);
+    if (now.mixDuration !== len) refuse(`These clips only have footage for a cross-fade of ${this.show(now.mixDuration)}, not ${this.show(len)}.`);
+    this.note(`cross-faded ${describeItem(now, this.fps, { lane: true })}`, i.id);
+  }
+
+  async enable(o) {
+    for (const i of list(o.clip).map((r) => this.clip(r))) {
+      if (!!i.disabled !== !o.on) {
+        const before = await this.c.get('timeline', 'selection');
+        await this.call('model', 'requestAddToSelection', i.id, true, false);
+        await this.call('timeline', 'switchEnableState');
+        await this.call('model', 'requestClearSelection');
+        if (before.length) await this.call('timeline', 'selectItems(QList<int>)', before);
+        await this.read();
+      }
+      this.note(`${i.name} on ${i.tag} is ${o.on ? 'on' : 'off'}`, i.id);
+    }
+  }
+
+  async track_set(o) {
+    const t = this.track(o.track);
+    if (o.name !== undefined) await this.call('model', 'setTrackName', t.id, o.name);
+    if (o.lock !== undefined) await this.call('model', 'setTrackLockedState', t.id, !!o.lock);
+    if (o.off !== undefined && !!o.off !== t.off) await this.call('timeline', 'hideTrack', t.id, !!o.off, false);
+    await this.read();
+    const now = this.tl.tracks.find((x) => x.id === t.id);
+    if ((o.off !== undefined && now.off !== !!o.off) || (o.lock !== undefined && now.locked !== !!o.lock)) refuse(`Kdenlive did not change ${t.tag}.`);
+    this.note(`track ${now.tag}${now.name ? ` "${now.name}"` : ''}${now.locked ? ' locked' : ''}${now.off ? (now.audio ? ' muted' : ' hidden') : ''}`);
+  }
+
+  async marker(o) {
+    const at = this.t(o.at);
+    if (o.delete) {
+      if (!(await this.call('guides', 'hasMarker', at))) refuse(`There is no marker at ${this.show(at)}.`);
+      await this.call('timeline', 'switchGuide', at, true, false);
+      if (await this.call('guides', 'hasMarker', at)) refuse(`The marker at ${this.show(at)} is still there.`);
+      return this.note(`deleted the marker at ${this.show(at)}`);
+    }
+    const m = { pos: at, comment: o.text ?? 'Marker', type: o.category ?? 0, ...(o.length !== undefined ? { duration: this.t(o.length) } : {}) };
+    if (!(await this.call('guides', 'importFromJson', JSON.stringify([m]), true, true))) refuse('Kdenlive refused the marker.');
+    this.note(`marker "${m.comment}" at ${this.show(at)}`);
+  }
+
+  // --- effects and motion ----------------------------------------------------
+
+  async change(i, f) {
+    const xml = await this.c.request('clip_xml', { clip: i.id });
+    const scene = parseScene(xml);
+    const r = f(scene);
+    await this.c.request('effects', { item: i.id, xml: writeScene(xml, scene) });
+    return { r, now: parseScene(await this.c.request('clip_xml', { clip: i.id })) };
+  }
+
+  async motion(i, spec) {
+    if (i.audioTrack) refuse(`${i.name} on ${i.tag} is sound; there is no picture to move.`);
+    const { r, now } = await this.change(i, (scene) => {
+      let e = scene.effects.find((x) => x.attrs.id === 'qtblend' && !x.props['kdenlive:hiddenbuiltin']) || scene.effects.find((x) => x.attrs.id === 'qtblend');
+      if (!e) scene.effects.push((e = { attrs: { id: 'qtblend' }, props: { rotate_center: '1', distort: '0', compositing: '0' } }));
+      let k;
+      try {
+        k = animate(e.props, { in: scene.in, length: i.duration, W: this.W, H: this.H, frames: this.t, asSeconds: (f) => f / this.fps }, spec);
+      } catch (err) {
+        refuse(err.message);
+      }
+      e.props.rect = k.rect;
+      e.props.rotation = k.rotation;
+      delete e.props.disable;
+      return k;
+    });
+    const got = now.effects.find((x) => x.attrs.id === 'qtblend');
+    if (!got || parseKeys(got.props.rect).length !== r.count) refuse(`Kdenlive did not take the keyframes on ${i.name}.`);
+    return r.count;
+  }
+
+  async animate(o) {
+    for (const ref of list(o.clip)) {
+      const i = this.clip(ref);
+      const n = await this.motion(i, o);
+      this.note(`animated #${i.id} ${i.name}: ${n} Kdenlive keyframes`, i.id);
+    }
+  }
+
+  async transform(o) {
+    for (const ref of list(o.clip)) {
+      const i = this.clip(ref);
+      await this.motion(i, { rest: o });
+      this.note(`positioned #${i.id} ${i.name}`, i.id);
+    }
+  }
+
+  value(name, v, i, scene) {
+    if (!isKeyed(v)) return typeof v === 'boolean' ? (v ? '1' : '0') : String(v);
+    const keys = v.map(([t, x, ease]) => {
+      if (ease !== undefined && !(ease in EASE)) refuse(`Unknown ease "${ease}". Choose from: ${Object.keys(EASE).join(', ')}.`);
+      const f = Math.min(i.duration - 1, Math.max(0, this.t(t)));
+      return { f: scene.in + f, ease: EASE[ease ?? 'linear'], v: String(x).trim().split(/\s+/).map(Number) };
+    });
+    if (keys.some((k) => k.v.some(Number.isNaN))) refuse(`${name}: keyframe values have to be numbers.`);
+    return writeKeys(keys.sort((a, b) => a.f - b.f));
+  }
+
+  async effect(o) {
+    if (o.track !== undefined && o.clip === undefined) {
+      const t = this.track(o.track);
+      if (o.set || o.remove) refuse('On a whole track an effect can only be added with its standard settings here; the user can adjust it in Kdenlive.');
+      if (!(await this.call('model', 'addTrackEffect', t.id, o.id))) refuse(`Kdenlive has no effect "${o.id}" for ${t.tag}. Search with kdenlive {do:"find", text:…}.`);
+      return this.note(`added ${o.id} to track ${t.tag}`);
+    }
+    for (const ref of list(o.clip)) {
+      let i = this.clip(ref);
+      const stackOf = async (x) => parseScene(await this.c.request('clip_xml', { clip: x.id }));
+      const has = (s) => s.effects.some((e) => e.attrs.id === o.id);
+      let stack = await stackOf(i);
+      if (!has(stack) && i.partner) {
+        // Sound effects belong on the sound half of a clip, picture effects on the picture half.
+        const other = await stackOf(i.partner);
+        if (has(other)) [i, stack] = [i.partner, other];
+      }
+      if (!has(stack)) {
+        if (o.remove) refuse(`${i.name} has no effect "${o.id}". It has: ${stack.effects.map((e) => e.attrs.id).join(', ') || 'none'}.`);
+        const added = async (x) => {
+          await this.call('model', 'addClipEffect', x.id, o.id);
+          return has(await stackOf(x));
+        };
+        if (!(await added(i))) {
+          if (i.partner && (await added(i.partner))) i = i.partner;
+          else refuse(`Kdenlive has no effect "${o.id}" for ${i.name}. Search with kdenlive {do:"find", text:…}.`);
+        }
+        stack = await stackOf(i);
+      }
+      if (o.remove || o.set || o.on !== undefined) {
+        const { now } = await this.change(i, (scene) => {
+          const e = scene.effects.find((x) => x.attrs.id === o.id);
+          if (o.remove) return scene.effects.splice(scene.effects.indexOf(e), 1);
+          for (const [k, v] of Object.entries(o.set || {})) {
+            if (!(k in e.props)) refuse(`${o.id} has no setting "${k}". It has: ${settings(e)}.`);
+            e.props[k] = this.value(k, v, i, scene);
+          }
+          if (o.on === false) e.props.disable = '1';
+          if (o.on === true) delete e.props.disable;
+        });
+        stack = now;
+        if (!!o.remove === has(stack)) refuse(`Kdenlive did not ${o.remove ? 'remove' : 'keep'} ${o.id} on ${i.name}.`);
+      }
+      const e = stack.effects.find((x) => x.attrs.id === o.id);
+      this.note(o.remove ? `removed ${o.id} from #${i.id} ${i.name}` : `${o.id} on ${i.tag}#${i.id}: ${settings(e)}`, i.id);
+    }
+  }
+
+  // Loudness in dB, on the sound half.
+  async volume(o) {
+    for (const ref of list(o.clip)) {
+      const i = this.clip(ref);
+      const a = i.audioTrack ? i : i.partner;
+      if (!a) refuse(`${i.name} has no sound in the timeline.`);
+      await this.effect({ clip: a.id, id: 'volume', set: { level: isKeyed(o.db) ? o.db : Number(o.db) } });
+    }
+  }
+
+  async titleFile(o) {
+    const frames = this.t(o.length ?? 4);
+    let xml;
+    try {
+      xml = titleXml(o, { W: this.W, H: this.H, frames });
+    } catch (e) {
+      refuse(e.message);
+    }
+    const name = String(o.text).split('\n')[0].replace(/[^\p{L}\p{N} ]/gu, '').trim().slice(0, 40) || 'Title';
+    const dir = scratch(crypto.randomUUID());
+    fs.mkdirSync(dir);
+    const file = path.join(dir, `${name}.kdenlivetitle`);
+    fs.writeFileSync(file, xml);
+    return file;
+  }
+}
+
+const settings = (e) => Object.entries(e.props).filter(([k]) => !k.startsWith('kdenlive:')).map(([k, v]) => `${k}=${v.length > 80 ? v.slice(0, 80) + '…' : v}`).join(', ');
+
+const OPS = { place: 'place', cut: 'cut', trim: 'trim', move: 'move', delete: 'delete', remove: 'remove', gap: 'gap', slip: 'slip', speed: 'speed', fade: 'fade', crossfade: 'crossfade', enable: 'enable', track: 'track_set', marker: 'marker', animate: 'animate', transform: 'transform', effect: 'effect', volume: 'volume' };
+
+/** Run a list of edits as one undo step. All of them happen, or none. */
+export async function edit(c, { ops, label, agent }) {
+  if (!Array.isArray(ops) || !ops.length) refuse('edit needs a list of ops.');
+  const bad = ops.find((o) => !(o?.do in OPS) && o?.do !== 'title' && o?.do !== 'add_track');
+  if (bad) refuse(`Unknown op "${bad.do}". Ops: ${[...Object.keys(OPS), 'title', 'add_track'].join(', ')}.`);
+  const ed = await Editor.on(c);
+
+  // Files and titles go into the bin first: Kdenlive reads those in the background.
+  const files = ops.filter((o) => o.do === 'place' && o.file).map((o) => o.file);
+  const titles = new Map();
+  for (const o of ops) if (o.do === 'title') titles.set(o, await ed.titleFile(o));
+  if (files.length || titles.size) {
+    const got = await ed.bring([...new Set([...files, ...titles.values()])]);
+    ops = ops.map((o) => {
+      if (o.do === 'title') return { ...o, do: 'place', clip: got[titles.get(o)].id, track: o.track ?? 'V2', length: o.length ?? 4, title: true };
+      return o.file ? { ...o, clip: got[o.file].id } : o;
+    });
+  }
+
+  await ed.read();
+  const free = await c.call('model', 'normalEdit');
+  if (!free) refuse('Kdenlive is in Overwrite or Insert mode, where edits push or erase clips. Ask the user to switch the timeline back to Normal Mode.');
+
+  await c.request('transaction', { label: label || ops.map((o) => (o.title ? 'title' : o.do)).join(', '), agent }, 10000);
+  try {
+    for (const [n, o] of ops.entries()) {
+      try {
+        if (o.do === 'add_track') await addTrack(ed, o);
+        else await ed[OPS[o.do]](o);
+        if (o.title && (o.in !== undefined || o.out !== undefined || o.zoom || o.keys)) refuse('Give a title its motion in "animate".');
+        if (o.animate) await ed.animate({ ...o.animate, clip: o.do === 'place' ? 'last' : o.clip });
+      } catch (e) {
+        if (ops.length > 1) e.message = `Op ${n + 1} (${o.title ? 'title' : o.do}): ${e.message}`;
+        throw e;
+      }
+    }
+    await c.send('commit', { where: { clips: [...ed.touched] } });
+  } catch (e) {
+    await c.send('rollback', {}, 10000).catch(() => {});
+    if (e instanceof KdenliveError || e.message) e.message += ' Nothing was changed.';
+    throw e;
+  }
+  return ed.lines;
+}
+
+// Kdenlive only offers this through its dialog, so fill that in.
+async function addTrack(ed, o) {
+  const audio = o.kind === 'audio';
+  const same = ed.tl.tracks.filter((t) => t.audio === audio);
+  const ref = o.above !== undefined ? ed.track(o.above) : o.below !== undefined ? ed.track(o.below) : same[0];
+  const known = new Set(ed.tl.tracks.map((t) => t.id));
+  const opened = ed.c.send('call', { object: 'timeline', name: 'beginAddTrack', args: [ref.id] }, 20000);
+  opened.catch(() => {});
+  let d;
+  for (let i = 0; i < 40 && !d; i++) {
+    await sleep(50);
+    d = await ed.c.send('dialog', {}, 2000);
+  }
+  if (!d) refuse('Kdenlive did not open its Add Track dialog.');
+  await ed.c.send('dialog_set', { name: audio ? 'audio_track' : 'video_track', value: true });
+  if (o.name) await ed.c.send('dialog_set', { name: 'track_name', value: o.name });
+  await ed.c.send('dialog_set', { name: 'before_select', value: o.below !== undefined ? 1 : 0 });
+  await ed.c.send('dialog_click', { button: '@ok' });
+  await opened;
+  await ed.read();
+  const t = ed.tl.tracks.find((x) => !known.has(x.id));
+  if (!t) refuse('Kdenlive did not add the track.');
+  if (o.name && t.name !== o.name) await ed.call('model', 'setTrackName', t.id, o.name);
+  await ed.read();
+  ed.note(`added track ${t.tag}${o.name ? ` "${o.name}"` : ''} (order now ${ed.tl.tracks.map((x) => x.tag).join(' ')})`);
+}
