@@ -157,3 +157,43 @@ test('titles and graphics go on the lowest free track above the footage', () => 
   assert.deepEqual(complete({ style: 'sweep', at: 10 }, 25), { style: 'sweep', duration: 1, at: '238f' });
   assert.equal(complete({ html: '<p>', at: 1 }, 25).duration, 4);
 });
+
+test('helpers at work at the same time stay in step when one of them shortens the film', async () => {
+  const { current, currentTime, happened, heard, news, partsOf, stand, forget } = await import('../server/src/shifts.mjs');
+  forget();
+  const fps = 25;
+  const ed = { fps, tl: { items: [{ id: 5 }, { id: 20 }, { id: 30, track: 3, start: 0 }] }, t: (v) => toFrames(v, fps), track: (x) => ({ id: { V1: 1, V2: 2, A2: 3 }[x] ?? assert.fail(x) }), look: (r) => (String(r).startsWith('A2') ? { track: 3, start: 0 } : null) };
+  heard(''); // Claude has read the timeline and starts three helpers
+  await new Promise((r) => setTimeout(r, 2));
+  const cuts = stand('Cuts');
+  // Cuts takes out 5-8 and then, in a second call, what is now 8-10.5. The music on A2 runs on.
+  happened('Cuts', { fps, moved: [{ from: 200, by: -75, tracks: [1, 2], film: true }], split: [{ id: 5, right: 19 }, { id: 19, right: 20 }] });
+  heard('Cuts', cuts);
+  happened('Cuts', { fps, moved: [{ from: 262, by: -62, tracks: [1, 2], film: true }], split: [] });
+  heard('Cuts', cuts);
+
+  const base = stand('Titles');
+  const f = (ops, who = 'Titles') => current(ops, ed, base, who);
+  assert.deepEqual(f([{ do: 'title', text: 'x', at: 16, length: 4 }]), [{ do: 'title', text: 'x', at: '=263f', length: 4 }]);
+  assert.deepEqual(f([{ do: 'place', clip: 5, at: 2 }]), [{ do: 'place', clip: 5, at: 2 }], 'before the cuts nothing moves, and a bin number is not a clip of the timeline');
+  assert.equal(currentTime(6, base, 'Titles', fps), '=125f', 'what was taken out is now at the cut');
+  assert.equal(currentTime('end', base, 'Titles', fps), 'end');
+  assert.equal(currentTime('=400f', base, 'Titles', fps), '=400f', 'the playhead is where it is');
+  assert.deepEqual(f([{ do: 'fade', clip: 'V1@16', in: 1 }]), [{ do: 'fade', clip: 'V1@=263f', in: 1 }]);
+  assert.deepEqual(f([{ do: 'fade', clip: 'A2@16', in: 1 }]), [{ do: 'fade', clip: 'A2@16', in: 1 }], 'the music did not move');
+  assert.deepEqual(f([{ do: 'volume', clip: 'A2@1', db: [[0, -4], [16, -14]] }])[0].db, [['0f', -4], ['263f', -14]], 'but its volume follows the film');
+  assert.deepEqual(partsOf(5, base, 'Titles'), [5, 19, 20]);
+  assert.deepEqual(f([{ do: 'effect', clip: 5, id: 'grayscale' }]), [{ do: 'effect', clip: ['=5', '=20'], id: 'grayscale' }], 'the parts that are still there');
+  assert.equal(news(base, 'Titles'), 'Meanwhile Cuts moved the film: what was at 0:08 is now at 0:05, what was at 0:13.48 is now at 0:08. Your times in this call were moved along. From now on use the new ones; clips that were cut have new ids.');
+
+  // Calls written in one go know the same; the next answer of the model knows what it was told.
+  heard('Titles', base);
+  assert.deepEqual(stand('Titles'), base);
+  await new Promise((r) => setTimeout(r, 270));
+  assert.equal(news(stand('Titles'), 'Titles'), '');
+  assert.deepEqual(current([{ do: 'title', at: 16 }], ed, stand('Titles'), 'Titles'), [{ do: 'title', at: 16 }]);
+  // The one who made the cuts knows them.
+  assert.equal(news(cuts, 'Cuts'), '');
+  assert.match(news(stand(''), ''), /^Meanwhile Cuts moved the film: [^.]*0:13\.48[^.]*\d\.$/);
+  forget();
+});

@@ -10,8 +10,9 @@ import { align, effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScen
 import { EASE } from './animate.mjs';
 import { claim } from './history.mjs';
 import { freeName, mediaFolder } from './look.mjs';
-import { describeItem, drop, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
+import { describeItem, describeTimeline, drop, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
 import { above } from './room.mjs';
+import { current, happened, partsOf, stand } from './shifts.mjs';
 import { fmt, toFrames } from './time.mjs';
 import { titleXml } from './title.mjs';
 
@@ -28,6 +29,8 @@ export class Editor {
     Object.assign(this, info);
     this.touched = new Set();
     this.lines = [];
+    this.moved = []; // what this edit moves and cuts, for the others who are at work
+    this.split = [];
     this.steps = Symbol(); // its steps in the undo history belong together
   }
 
@@ -65,8 +68,19 @@ export class Editor {
       const f = this.t(at[2]);
       return t.items.find((i) => i.start <= f && f < i.end) || refuse(`There is no clip on ${t.tag} at ${this.show(f)}.`);
     }
-    const id = parseInt(s.replace(/^#/, ''), 10);
-    return this.tl.items.find((i) => i.id === id) || refuse(`There is no clip #${s.replace(/^#/, '')} in the timeline (ids change after cuts and undo; look again).`);
+    const id = parseInt(s.replace(/^[#=]/, ''), 10); // "=8": that one, as it is right now, see shifts.mjs
+    const parts = (s.startsWith('=') ? [id] : partsOf(id, this.base, this.who)).map((x) => this.tl.items.find((i) => i.id === x)).filter(Boolean);
+    if (parts.length > 1) refuse(`#${id} was cut in the meantime. Its parts: ${parts.map((i) => describeItem(i, this.fps, { lane: true })).join('; ')}. Say which one.`);
+    return parts[0] || refuse(`There is no clip #${s.replace(/^[#=]/, '')} in the timeline (ids change after cuts and undo; look again).`);
+  }
+
+  /** The same, without a word if there is none. */
+  look(ref) {
+    try {
+      return this.clip(ref);
+    } catch {
+      return null;
+    }
   }
 
   call(object, name, ...args) {
@@ -167,7 +181,8 @@ export class Editor {
       if (!i || now.locked) continue;
       await this.call('timeline', 'requestClipCut', i.id, f);
       await this.read();
-      if (!this.tl.tracks.find((x) => x.id === t.id).items.some((x) => x.start === f)) refuse(`Kdenlive would not cut ${i.name} at ${this.show(f)}.`);
+      const right = this.tl.tracks.find((x) => x.id === t.id).items.find((x) => x.start === f) ?? refuse(`Kdenlive would not cut ${i.name} at ${this.show(f)}.`);
+      for (const [a, b] of [[i, right], [i.partner, right.partner]]) if (a && b && a.id !== b.id) this.split.push({ id: a.id, right: b.id });
     }
   }
 
@@ -197,6 +212,9 @@ export class Editor {
     const ok = await this.call('timeline', 'requestSpacerEndOperation', first, pos, pos + by, tid, [], track ? -1 : from);
     if (!ok) refuse(`The clips after ${this.show(from)} cannot move by ${this.show(by)}; something is in the way or locked.`);
     const want = new Map(later.map((i) => [i.id, i.start + by]));
+    const tracks = track ? [...new Set(later.flatMap((i) => [i.track, i.partner?.track ?? i.track]))] : this.tl.tracks.filter((t) => !t.locked).map((t) => t.id);
+    const footage = this.tl.tracks.findLast((t) => !t.audio);
+    this.moved.push({ from, by, tracks, film: tracks.includes(footage?.id) });
     await this.read();
     for (const i of this.tl.items) if (want.has(i.id) && i.start !== want.get(i.id)) refuse(`${i.name} on ${i.tag} did not move along; its track may be locked.`);
   }
@@ -230,11 +248,21 @@ export class Editor {
     const from = this.t(o.from);
     const to = this.t(o.to);
     if (!(to > from)) refuse('remove needs from < to.');
-    const locked = this.tl.tracks.filter((t) => t.locked && t.items.some((i) => i.end > from));
-    if (locked.length && o.close !== false) refuse(`${locked.map((t) => t.tag).join(', ')} is locked and would go out of sync. Unlock it first.`);
+    // Tracks that run on as they are, such as the music. Kdenlive leaves out the ones that are locked.
+    const keep = list(o.keep).map((t) => this.track(t));
+    const locked = this.tl.tracks.filter((t) => t.locked && !keep.includes(t) && t.items.some((i) => i.end > from));
+    if (locked.length && o.close !== false) refuse(`${locked.map((t) => t.tag).join(', ')} is locked and would go out of sync. Unlock it first, or name it in keep to let it run on.`);
+    const half = keep.flatMap((t) => t.items).find((i) => i.end > from && i.partner && !keep.some((t) => t.id === i.partner.track));
+    if (half) refuse(`${half.tag} cannot stay as it is: ${half.name} there belongs to #${half.partner.id} on ${half.partner.tag}, which would move.`);
+    const lock = async (on) => {
+      for (const t of keep) if (!t.locked) await this.call('model', 'setTrackLockedState', t.id, on);
+      if (keep.length) await this.read();
+    };
+    await lock(true);
     await this.clear(this.tl.tracks, from, to);
     if (o.close !== false) await this.shift(to, from - to);
-    this.note(`removed ${this.show(from)}–${this.show(to)}${o.close === false ? ', leaving the gap' : ' and closed the gap'}`);
+    await lock(false);
+    this.note(`removed ${this.show(from)}–${this.show(to)}${o.close === false ? ', leaving the gap' : ' and closed the gap'}${keep.length ? `; ${keep.map((t) => t.tag).join(', ')} runs on` : ''}`);
   }
 
   async delete(o) {
@@ -630,9 +658,10 @@ export async function edit(c, { ops, label, agent, quick }, me = crew.as(agent))
   const bad = ops.find((o) => !(o?.do in OPS) && o?.do !== 'title' && o?.do !== 'add_track');
   if (bad) refuse(`Unknown op "${bad.do}". Ops: ${[...Object.keys(OPS), 'title', 'add_track'].join(', ')}.`);
   const ed = await Editor.on(c);
+  Object.assign(ed, { base: me.base ?? stand(agent), who: agent });
   if (crew.watched()) {
     await ed.read();
-    const first = scene(ed, ops[0]);
+    const first = scene(ed, current([ops[0]], ed, ed.base, agent)[0]);
     me.point(first.at, first.say);
   }
   return crew.inTurn(() => carryOut(ed, { ops, label, agent, quick }, me));
@@ -655,6 +684,7 @@ async function carryOut(ed, { ops, label, agent, quick }, me) {
   }
 
   await ed.read();
+  ops = current(ops, ed, ed.base, agent);
   const free = await c.call('model', 'normalEdit');
   if (!free) refuse('Kdenlive is in Overwrite or Insert mode, where edits push or erase clips. Ask the user to switch the timeline back to Normal Mode.');
 
@@ -692,6 +722,9 @@ async function carryOut(ed, { ops, label, agent, quick }, me) {
     e.message += e.code === 'gone' ? ' Kdenlive offers to recover the project when it is opened again.' : ' The timeline is unchanged.';
     throw e;
   }
+  happened(agent, ed);
+  // After a cut that moved the rest: where everything is now, so that nobody has to ask.
+  if (ed.moved.some((m) => m.film)) ed.note(`Now:\n${describeTimeline(ed.tl, ed.fps, { from: Math.min(...ed.moved.map((m) => m.from + Math.min(m.by, 0))) - 1, limit: 30 })}`);
   return ed.lines;
 }
 

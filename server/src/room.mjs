@@ -11,6 +11,16 @@ const refuse = (m) => {
 
 const kept = new Map();
 export const letGo = (key) => kept.delete(key);
+/** The film moved: the places that are kept go along. */
+export function slide(to) {
+  for (const r of kept.values()) {
+    const from = to(r.from);
+    if (from === r.from) continue;
+    r.to += from - r.from;
+    r.from = from;
+    r.moved?.({ track: r.track, from: r.from, to: r.to });
+  }
+}
 
 const taken = (t, from, to, key) => t.items.find((i) => i.start < to && i.end > from) || [...kept].find(([k, r]) => k !== key && r.track === t.id && r.from < to && r.to > from)?.[1];
 /** The lowest video track above the footage that is free there, if there is one. */
@@ -41,8 +51,8 @@ async function find(c, a, key, add) {
   const length = toFrames(a.duration, fps);
   const start = (t) => (a.at === 'end' ? Math.max(0, ...(t?.items ?? tl.items).map((i) => i.end)) : toFrames(a.at ?? 0, fps));
   const keep = (t, from) => {
-    const at = { track: t.id, from, to: from + length };
-    kept.set(key, { ...at, name: a.name || 'another graphic' });
+    const at = { track: t.id, from, to: from + length, name: a.name || 'another graphic' };
+    kept.set(key, at);
     return at;
   };
   if (a.track !== undefined) {

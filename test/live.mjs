@@ -95,6 +95,22 @@ if (part === 'all' || part === 'edits') {
     await bad('edit', edit('x', { do: 'delete', clip: 'V2@6' }, { do: 'cut', at: 3 }, { do: 'move', clip: 'V1@1', by: -10 }), /Op 3 \(move\).*unchanged/s);
     assert.equal(await state(), before);
   });
+  await check('helpers stay in step when one of them shortens the film', async () => {
+    const before = await state();
+    const [, clip] = before.match(/#(\d+) interview one/);
+    const as = (agent, ...ops) => ({ agent, ...edit(ops[0].do, ...ops) });
+    await good('edit', as('Cuts', { do: 'remove', from: 2, to: 4, keep: 'A2' }), /A2 runs on/, /Now:\nV2: ?\n? .*b-roll\.mp4 0:03–0:07/);
+    // The others were told their times before that.
+    await good('edit', as('Titles', { do: 'title', text: 'Harbour', at: 12, length: 3 }), /0:10–0:13/, /what was at 0:04 is now at 0:02/);
+    await good('edit', as('Sound', { do: 'volume', clip: 'A2@1', db: [[0, 0], [12, -12]] }), /level=0=0;250=-12/);
+    await good('edit', as('Colour', { do: 'effect', clip, id: 'greyscale' }), new RegExp(`greyscale on V1#${clip}:.*greyscale on V1#\\d+:`, 's'));
+    await bad('edit', as('Motion', { do: 'animate', clip, in: 'left' }), /was cut in the meantime\. Its parts: #\d+ V1 .*0:00–0:02.*; #\d+ V1 .*0:02–0:18/);
+    assert.match(await state(), /A2:\n  #\d+ music\.mp3 0:00–0:20/);
+    await good('kdenlive', { do: 'undo', steps: 4 });
+    assert.equal(await state(), before);
+    await bad('edit', edit('x', { do: 'remove', from: 2, to: 4, keep: 'A1' }), /A1 cannot stay as it is.*unchanged/s);
+    await new Promise((r) => setTimeout(r, 300)); // calls right after each other count as written in one go
+  });
   await check('one undo takes back a whole edit, redo brings it back', async () => {
     const before = await state();
     await good('edit', edit('several', { do: 'remove', from: 6, to: 8 }, { do: 'cut', at: 3 }, { do: 'marker', at: 2, text: 'Beat' }));

@@ -7,6 +7,7 @@ import { warm } from './graphic.mjs';
 import { frames } from './look.mjs';
 import { describeProject, projectInfo, resolveHere } from './project.mjs';
 import { complete, letGo, roomFor } from './room.mjs';
+import { heard } from './shifts.mjs';
 import { fmt, stretch } from './time.mjs';
 import { written } from './written.mjs';
 
@@ -28,6 +29,7 @@ const now = (saw) =>
     if (c.info.dialog) return { text: dialogText(c.info.dialog) };
     const { here, project } = await describeProject(c, { room: 9000 });
     saw(c);
+    heard(''); // the message tells Claude how things are now
     const same = project === told;
     told = project;
     return { text: `${here}\n${same ? 'Nothing on the timeline has changed since the message before.' : project}` };
