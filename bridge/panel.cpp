@@ -73,6 +73,9 @@ static Named nameStep(const QString &tool, const QJsonObject &in)
         if (t == s("look")) {
             return {Icon::Eye, s("Look at the picture")};
         }
+        if (t == s("listen")) {
+            return {Icon::Wave, s("Listen to the sound")};
+        }
         if (t == s("graphic")) {
             return {Icon::Picture, in.contains(s("name")) ? s("Draw ") + word("name") : s("Draw a graphic")};
         }

@@ -18,6 +18,7 @@ import * as panel from './panel.mjs';
 import { backupOnce, describeBin, describeProject, projectInfo, projectName, resolveHere } from './project.mjs';
 import { INSTRUCTIONS } from './prompts.mjs';
 import { complete, letGo, roomFor } from './room.mjs';
+import { currentTime, forget, heard, news, stand } from './shifts.mjs';
 import { STYLE_LIST, STYLE_NAMES } from './styles.mjs';
 import { fmt, toFrames } from './time.mjs';
 import { WINDOW, useWindow } from './window.mjs';
@@ -31,7 +32,7 @@ title {text, at, [length=4, track=next free one above the footage, position:"cen
 cut {at: time|[times], [track|clip]}  – default: all unlocked tracks
 trim {clip, [start], [end], [ripple]}  – new timeline start/end
 move {clip, [at|by], [track]}   slip {clip, by}   delete {clip|[clips], [ripple]}
-remove {from, to, [close=true]}  – cuts a section out of all tracks and closes up
+remove {from, to, [keep: track|[tracks] that run on uncut, such as music], [close=true]}  – cuts a section out of all tracks and closes up
 gap {at, length, [track]}   speed {clip, percent, [keep_pitch]}   enable {clip, on}  – a clip on an audio track: just its sound
 fade {clip, [in], [out]}   crossfade {clip, [length=1, 0 removes it], [side:"start"|"end"]}
 animate {clip, [in, out: left|right|top|bottom|fade|zoom|pop|spin, joined with "+"], [duration=0.5, out_duration], [ease: smooth|linear|fast|spring|bounce|soft], [zoom:{from=1,to=1.15,x,y (focus %), start, duration, ease}], [keys:[{t, x, y (px offset), scale, rotate, opacity 0-1, ease}]]}
@@ -141,6 +142,7 @@ async function withKdenlive(f, { changes = false } = {}) {
   try {
     await crew.join(c.inst);
     if (!c.info.enabled) refuse('The user has switched Claude off in Kdenlive (the Claude button in the toolbar). Ask them to switch it on.');
+    if (seen !== place(c)) forget(); // nothing known about another timeline helps here
     if (changes && seen && seen !== place(c)) refuse(`Another project or sequence is in front now: ${projectName(c)}. Nothing was changed. Read it with timeline, and check with the user if this is not what they meant.`);
     seen ??= place(c);
     return await f(c);
@@ -148,6 +150,9 @@ async function withKdenlive(f, { changes = false } = {}) {
     c.close();
   }
 }
+
+// A time in a helper's call, as it is now. Claude itself is only told what moved: it may know already.
+const mine = (t, a, me, fps) => (a.agent ? currentTime(t, me.base, a.agent, fps) : t);
 
 // Tell about the safety copy once, with the first answer that succeeds.
 let copied = '';
@@ -166,7 +171,7 @@ async function timelineTool(a, me) {
     await crew.calm();
     seen = place(c);
     const { fps } = await projectInfo(c);
-    const r = await describeProject(c, { from: a.from === undefined ? 0 : toFrames(a.from, fps), to: a.to === undefined ? Infinity : toFrames(a.to, fps), bin: a.bin !== false });
+    const r = await describeProject(c, { from: a.from === undefined ? 0 : toFrames(mine(a.from, a, me, fps), fps), to: a.to === undefined ? Infinity : toFrames(mine(a.to, a, me, fps), fps), bin: a.bin !== false });
     me.point(r.picked.length ? { clips: r.picked } : { from: r.playhead, to: r.playhead }, 'reading the timeline');
     return `${r.here}\n${r.project}`;
   });
@@ -190,7 +195,8 @@ async function lookTool(a, me) {
       const r = await c.request('screenshot', { what: 'window', max_width: a.width ?? 1400 }, 20000);
       return [{ type: 'image', data: r.png ?? r.data, mimeType: 'image/png' }];
     }
-    const { at } = await resolveHere(c, { at: a.at });
+    const { fps } = await projectInfo(c);
+    const { at } = await resolveHere(c, { at: a.at.map((t) => mine(t, a, me, fps)) });
     const r = await frames(c, at, a.width);
     return [{ type: 'text', text: r.text }, { type: 'image', data: r.data, mimeType: r.mimeType }];
   });
@@ -203,11 +209,13 @@ async function graphicTool(a, me) {
   const job = background(`the graphic "${name}"`, async () => {
     try {
       const drawn = await withKdenlive(async (c) => {
-        a = complete({ ...(await resolveHere(c, a)), name }, (await projectInfo(c)).fps);
+        const { fps } = await projectInfo(c);
+        a = complete({ ...(await resolveHere(c, { ...a, at: mine(a.at, a, me, fps) })), name }, fps);
         await safely(c);
         const at = await roomFor(c, a, key, () => edit(c, { label: `track for ${name}`, agent: a.agent, ops: [{ do: 'add_track', kind: 'video' }] }, me));
         me.point(at, `drawing ${name}`);
         me.ghost(key, { name, at, progress: 0 });
+        at.moved = (to) => me.ghost(key, { at: to }); // others may shorten the film meanwhile
         const film = await graphic(c, a, (progress, image) => {
           me.ghost(key, { progress, image });
           me.say(`drawing ${name}`, progress);
@@ -216,7 +224,7 @@ async function graphicTool(a, me) {
       }, { changes: true });
       const { at } = drawn;
       try {
-        const lines = await withKdenlive((c) => edit(c, { label: name, agent: a.agent, quick: true, ops: [{ do: 'place', file: drawn.file, track: `id:${at.track}`, at: `${at.from}f`, length: `${drawn.frames}f` }] }, me), { changes: true });
+        const lines = await withKdenlive((c) => edit(c, { label: name, agent: a.agent, quick: true, ops: [{ do: 'place', file: drawn.file, track: `id:${at.track}`, at: `=${at.from}f`, length: `${drawn.frames}f` }] }, me), { changes: true });
         me.did = name;
         return `${lines.join('\n')}\nSaved as ${drawn.file}, with its .html source beside it.`;
       } catch (e) {
@@ -339,14 +347,18 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     const f = HANDLERS[params.name] || refuse(`Unknown tool ${params.name}.`);
     const a = params.arguments || {};
     me = crew.as(a.agent, params._meta?.['claudecode/toolUseId']);
+    me.base = stand(a.agent);
     const r = await f(a, me);
     me.idle(true);
-    return { content: typeof r === 'string' ? [{ type: 'text', text: r }] : r };
+    const more = news(me.base, a.agent);
+    const content = typeof r === 'string' ? [{ type: 'text', text: r }] : r;
+    return { content: more ? [...content, { type: 'text', text: more }] : content };
   } catch (e) {
     me?.idle(false);
     if (process.env.KDENLIVE_MCP_DEBUG) console.error(e);
-    return { isError: true, content: [{ type: 'text', text: e.message || String(e) }] };
+    return { isError: true, content: [{ type: 'text', text: [e.message || String(e), me ? news(me.base, me.who) : ''].filter(Boolean).join('\n') }] };
   } finally {
+    if (me) heard(me.who, me.base);
     panel.landed(me?.call);
   }
 });

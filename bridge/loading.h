@@ -31,12 +31,27 @@ inline QAbstractItemModel *clipList(const QWidget *window)
     return known;
 }
 
+/**
+ * Kdenlive's number for the status of a clip, 0 if it cannot be told. It is not the same in every version,
+ * but it has always followed the number for what is being worked out about a clip, and that one gives
+ * itself away by its type.
+ */
+inline int statusRole(const QModelIndex &clip)
+{
+    static int known = 0;
+    for (int r = Qt::UserRole + 14; !known && r < Qt::UserRole + 30; r++) {
+        if (QByteArray(clip.data(r).typeName()).contains("TaskManagerStatus")) {
+            known = r + 1;
+        }
+    }
+    return known;
+}
+
 /** The name of a clip that is still being read, or nothing. */
 inline QString clipBeingRead(const QAbstractItemModel *clips, const QModelIndex &folder = QModelIndex())
 {
-    // Kdenlive's number for a clip's status. A clip that is there can be dragged; one that is being read
-    // or whose file is missing cannot, and only this tells the two apart.
-    constexpr int StatusRole = Qt::UserRole + 17;
+    // A clip that is there can be dragged; one that is being read or whose file is missing cannot, and
+    // only its status tells the two apart.
     enum { Missing = 2, Waiting = 3, Deleting = 4 };
     static QHash<QString, QElapsedTimer> unknown;
     if (!clips) {
@@ -52,7 +67,8 @@ inline QString clipBeingRead(const QAbstractItemModel *clips, const QModelIndex 
             }
             continue;
         }
-        const int status = i.data(StatusRole).toInt();
+        const int role = statusRole(i);
+        const int status = role ? i.data(role).toInt() : -1;
         if (status == Missing) {
             continue;
         }

@@ -2,7 +2,7 @@
 export function toFrames(v, fps) {
   if (typeof v === 'number' && Number.isFinite(v)) return Math.round(v * fps);
   const s = String(v ?? '').trim();
-  if (/^-?\d+f$/.test(s)) return parseInt(s, 10);
+  if (/^=?-?\d+f$/.test(s)) return parseInt(s.replace('=', ''), 10); // "=120f": as it is right now, see shifts.mjs
   if (/^-?\d+(\.\d+)?s?$/.test(s)) return Math.round(parseFloat(s) * fps);
   const neg = s.startsWith('-');
   const p = s.replace(/^-/, '').split(':');
