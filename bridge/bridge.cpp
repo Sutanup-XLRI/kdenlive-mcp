@@ -1166,7 +1166,11 @@ private:
         guard(method);
         if (method == QLatin1String("ping")) {
             QMainWindow *w = mainWindow();
-            return QJsonObject{{QStringLiteral("bridge"), QLatin1String(BRIDGE_VERSION)},
+            // Differs for every project and sequence, so a client notices when another one is in front.
+            QQuickWidget *t = w ? activeTimelineWidget() : nullptr;
+            const auto timeline = quintptr(t ? qmlObject(t, QStringLiteral("controller")) : nullptr);
+            return QJsonObject{{QStringLiteral("timeline"), QString::number(timeline, 16)},
+                               {QStringLiteral("bridge"), QLatin1String(BRIDGE_VERSION)},
                                {QStringLiteral("protocol"), PROTOCOL},
                                {QStringLiteral("kdenlive"), QCoreApplication::applicationVersion()},
                                {QStringLiteral("qt"), QLatin1String(qVersion())},

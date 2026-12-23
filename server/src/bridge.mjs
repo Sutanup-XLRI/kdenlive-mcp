@@ -74,15 +74,13 @@ export class Connection {
   }
 
   // The newest Kdenlive that answers; files left behind by one that is gone are cleaned up.
-  static async open() {
-    for (const inst of instances()) {
-      try {
-        return new Connection(await dial(inst), inst);
-      } catch (e) {
-        if (e.code === 'ENOENT' || e.code === 'ECONNREFUSED') fs.rmSync(inst.file, { force: true });
-      }
+  static async open(inst) {
+    try {
+      return new Connection(await dial(inst), inst);
+    } catch (e) {
+      if (e.code === 'ENOENT' || e.code === 'ECONNREFUSED') fs.rmSync(inst.file, { force: true });
+      return null;
     }
-    return null;
   }
 
   #read(d) {
@@ -161,14 +159,24 @@ export function dialogText(d) {
   );
 }
 
+// With several Kdenlive windows open, stay with the one used so far while it is there and switched on.
+let current = null;
 export async function connect() {
-  const c = await Connection.open();
+  const found = [];
+  for (const inst of instances().sort((a, b) => (b.pid === current) - (a.pid === current))) {
+    const c = await Connection.open(inst);
+    if (!c) continue;
+    found.push(c);
+    c.info = await c.send('ping', {}, 25000); // a large project can take this long to open
+    if (c.info.enabled) break;
+  }
+  const c = found.find((x) => x.info.enabled) || found[0];
+  for (const x of found) if (x !== c) x.close();
   if (!c) throw new KdenliveError('not_connected', 'Kdenlive is not open with Claude switched on. Use kdenlive {do:"open"} to start it.');
-  const p = await c.send('ping', {}, 25000); // a large project can take this long to open
-  if (p.protocol !== PROTOCOL) {
+  if (c.info.protocol !== PROTOCOL) {
     c.close();
     throw new KdenliveError('old_bridge', 'The Claude extension was updated while Kdenlive was open. Save the project and restart Kdenlive.');
   }
-  c.info = p;
+  current = c.info.pid;
   return c;
 }

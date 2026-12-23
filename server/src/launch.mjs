@@ -16,14 +16,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export function run(file, args, { timeout = 60000, input } = {}) {
   return new Promise((resolve, reject) => {
     const p = execFile(file, args, { timeout, windowsHide: true, maxBuffer: 64 << 20 }, (e, stdout, stderr) => {
-      if (e) reject(Object.assign(new Error(`${path.basename(file)} failed: ${(String(stderr) || e.message).trim().slice(-400)}`), { stdout, stderr }));
+      if (e) reject(Object.assign(new Error(`${path.basename(file)} failed: ${(String(stderr) || e.message).trim().slice(-400)}`), { code: e.code, stdout, stderr }));
       else resolve({ stdout, stderr });
     });
     if (input !== undefined) p.stdin.end(input);
   });
 }
 
-async function runningWithoutBridge() {
+// true, false, or null when the system does not say.
+async function isRunning() {
   try {
     if (WIN) {
       const { stdout } = await run('tasklist.exe', ['/FI', 'IMAGENAME eq kdenlive.exe', '/NH', '/FO', 'CSV'], { timeout: 8000 });
@@ -31,8 +32,8 @@ async function runningWithoutBridge() {
     }
     await run('pgrep', ['-x', 'kdenlive'], { timeout: 4000 });
     return true;
-  } catch {
-    return false;
+  } catch (e) {
+    return !WIN && e.code === 1 ? false : null;
   }
 }
 
@@ -100,7 +101,7 @@ export function installBridge() {
 
 function writeLauncher(exe, plugins) {
   const cmd = path.join(HOME, 'Kdenlive with Claude.cmd');
-  const text = ['@echo off', 'chcp 65001 >nul', `set "QT_PLUGIN_PATH=${plugins}"`, 'set "QT_QPA_GENERIC_PLUGINS=claudebridge"', `cd /d "${path.dirname(exe)}"`, `start "" "${exe}" %*`, ''].join('\r\n');
+  const text = ['@echo off', 'chcp 65001 >nul', `set "QT_PLUGIN_PATH=${plugins}"`, 'set "QT_QPA_GENERIC_PLUGINS=claudebridge"', 'echo started> "%~dp0started.txt"', `cd /d "${path.dirname(exe)}"`, `start "" "${exe}" %*`, ''].join('\r\n');
   fs.writeFileSync(cmd, text);
   return cmd;
 }
@@ -139,16 +140,18 @@ export async function open(project) {
   });
   const notes = [];
   if (!c) {
-    if (await runningWithoutBridge()) {
+    if (await isRunning()) {
       throw new KdenliveError('without_bridge', 'Kdenlive is already open, but it was started the ordinary way, without the Claude button. Ask the user to save and close it, then call this again. (Opening it from the "Kdenlive + Claude" desktop shortcut avoids this.)');
     }
     const exe = await findKdenlive();
     const plugins = installBridge();
     fs.mkdirSync(HOME, { recursive: true });
     fs.writeFileSync(path.join(HOME, 'kdenlive.json'), JSON.stringify({ exe }));
+    const started = path.join(HOME, 'started.txt'); // written by the launcher
     const env = { QT_PLUGIN_PATH: plugins, QT_QPA_GENERIC_PLUGINS: 'claudebridge' };
     const direct = () => spawn(exe, [], { detached: true, stdio: 'ignore', cwd: path.dirname(exe), env: cleanEnv(env) }).unref();
     if (WIN) {
+      fs.rmSync(started, { force: true });
       const cmd = writeLauncher(exe, plugins);
       const mark = path.join(HOME, 'shortcut.txt');
       if (!exists(mark)) {
@@ -169,7 +172,8 @@ export async function open(project) {
     while (!c && Date.now() - from < 55000) {
       await sleep(500);
       c = instances().length ? await connect().catch(() => null) : null;
-      if (!c && WIN && !retried && Date.now() - from > 12000 && !(await runningWithoutBridge())) {
+      // Only if Explorer never ran the launcher: a slow computer must not end up with two Kdenlives.
+      if (!c && WIN && !retried && Date.now() - from > 12000 && !exists(started) && (await isRunning()) === false) {
         retried = true;
         direct();
       }

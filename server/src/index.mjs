@@ -125,10 +125,16 @@ const refuse = (m) => {
   throw new KdenliveError('refused', m);
 };
 
-async function withKdenlive(f) {
+// The project and sequence Claude last read. Clip numbers and times mean nothing in another one.
+let seen = null;
+const place = (c) => `${c.info.pid} ${c.info.timeline} ${projectName(c)}`;
+
+async function withKdenlive(f, { changes = false } = {}) {
   const c = await connect();
   try {
     if (!c.info.enabled) refuse('The user has switched Claude off in Kdenlive (the Claude button in the toolbar). Ask them to switch it on.');
+    if (changes && seen && seen !== place(c)) refuse(`Another project or sequence is in front now: ${projectName(c)}. Nothing was changed. Read it with timeline, and check with the user if this is not what they meant.`);
+    seen ??= place(c);
     return await f(c);
   } finally {
     c.close();
@@ -151,6 +157,7 @@ const seconds = (args, fps, name, fallback) => (args[name] === undefined ? fallb
 
 async function readTimelineTool(a) {
   return withKdenlive(async (c) => {
+    seen = place(c);
     const wantBin = a.bin !== false;
     const p = wantBin ? await readProject(c) : await projectInfo(c);
     const tl = await readTimeline(c);
@@ -175,7 +182,7 @@ async function editTool(a) {
   return withKdenlive(async (c) => {
     await safely(c);
     return andCopy((await edit(c, await resolveHere(c, a))).join('\n'));
-  });
+  }, { changes: true });
 }
 
 async function lookTool(a) {
@@ -197,9 +204,9 @@ async function graphicTool(a) {
       await safely(c);
       a = await resolveHere(c, a);
       return graphic(c, a);
-    });
+    }, { changes: true });
     try {
-      const lines = await withKdenlive((c) => edit(c, { label: a.name || 'motion graphic', agent: a.agent, ops: [{ do: 'place', file: drawn.file, track: a.track ?? 'V2', at: a.at, length: `${drawn.frames}f` }] }));
+      const lines = await withKdenlive((c) => edit(c, { label: a.name || 'motion graphic', agent: a.agent, ops: [{ do: 'place', file: drawn.file, track: a.track ?? 'V2', at: a.at, length: `${drawn.frames}f` }] }), { changes: true });
       return `${lines.join('\n')}\nSaved as ${drawn.file}, with its .html source beside it.`;
     } catch (e) {
       e.message += ` The graphic itself is ready: ${drawn.file}. Place it with edit {do:"place", file:…} somewhere free, or on another track.`;
@@ -212,6 +219,7 @@ async function graphicTool(a) {
 async function kdenliveTool(a) {
   if (a.do === 'open') {
     const { info, notes } = await open(a.path);
+    seen = null;
     return [`Kdenlive ${info.kdenlive} is open with Claude ${info.enabled ? 'on' : 'off'}: ${info.window}`, ...notes, info.dialog ? dialogText(info.dialog) : ''].filter(Boolean).join('\n');
   }
   if (a.do === 'render_status') return renderStatus();
@@ -235,6 +243,8 @@ async function kdenliveTool(a) {
           const file = path.resolve(/\.kdenlive$/i.test(a.path) ? a.path : `${a.path}.kdenlive`);
           if (fs.existsSync(file)) refuse(`${file} already exists. Choose another name, or let the user save over it in Kdenlive.`);
           if (!(await c.request('call', { object: 'projectmanager', name: 'saveFileAs', args: [file, false, false] }, 60000))) refuse(`Kdenlive could not save to ${file}.`);
+          c.info = await c.send('ping', {}, 25000);
+          seen = place(c);
           return `Saved as ${file}.`;
         }
         if (projectName(c) === 'Untitled') refuse('This project has never been saved. Ask the user where to save it and give path.');
@@ -286,7 +296,7 @@ async function kdenliveTool(a) {
       default:
         return refuse(`Unknown: ${a.do}`);
     }
-  });
+  }, { changes: ['save', 'undo', 'redo', 'import'].includes(a.do) });
 }
 
 async function advancedTool(a) {
@@ -300,7 +310,7 @@ async function advancedTool(a) {
     await safely(c);
     const r = a.do === 'action' ? await c.request('action', { name: a.name }) : await c.request('call', { object: a.object, name: a.name, args: a.args || [] });
     return r === null || r === undefined ? 'Done.' : JSON.stringify(r);
-  });
+  }, { changes: ['call', 'action'].includes(a.do) });
 }
 
 const HANDLERS = { timeline: readTimelineTool, edit: editTool, look: lookTool, graphic: graphicTool, kdenlive: kdenliveTool, advanced: advancedTool };

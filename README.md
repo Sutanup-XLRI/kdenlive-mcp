@@ -19,6 +19,7 @@ If the install window closes without doing anything (a reported fault in some Mi
 - Point at things: put the playhead somewhere or select a clip, and say "cut here" or "make this one slide in from the left".
 - A coloured name tag shows on the timeline where Claude is working.
 - Each request is one step in Undo, named "Claude: …". Ctrl+Z takes it back.
+- If you switch to another project or sequence, Claude reads it afresh before changing anything. With two Kdenlive windows open, it stays with the one it started in.
 - Before its first change to a project, Claude keeps a copy in `C:\Users\<you>\.kdenlive-claude\backups`.
 
 Things to ask for:
