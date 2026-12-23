@@ -38,6 +38,9 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QDateTime>
+#include <QUuid>
+#include <QLibrary>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMainWindow>
@@ -216,6 +219,15 @@ static bool toArgument(const QJsonValue &j, QMetaType type, QVariant &out)
         const QJsonObject o = j.toObject();
         for (auto it = o.begin(); it != o.end(); ++it) {
             m.insert(it.key(), it.value().toVariant().toString());
+        }
+        out = QVariant::fromValue(m);
+        return true;
+    }
+    if (type == QMetaType::fromType<QMap<int, QString>>()) {
+        QMap<int, QString> m;
+        const QJsonObject o = j.toObject();
+        for (auto it = o.begin(); it != o.end(); ++it) {
+            m.insert(it.key().toInt(), it.value().toString());
         }
         out = QVariant::fromValue(m);
         return true;
@@ -419,6 +431,12 @@ static QObject *effectStackModel()
         }
     }
     return nullptr;
+}
+
+// Kdenlive's own program file. Linux AppImages start it through a link with another name.
+static QString program()
+{
+    return QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath();
 }
 
 static QUndoStack *undoStack()
@@ -953,6 +971,9 @@ private:
         } else {
             w->statusBar()->insertPermanentWidget(0, m_button);
         }
+        // Wide enough for its usual texts, so a full toolbar cannot squeeze it.
+        m_button->setText(QStringLiteral("\u25CF Claude: connected"));
+        m_button->setMinimumWidth(m_button->sizeHint().width());
         m_button->show();
         m_idle.setSingleShot(true);
         m_idle.setInterval(2500);
@@ -1014,7 +1035,7 @@ private:
                                               {QStringLiteral("pipe"), m_server.fullServerName()},
                                               {QStringLiteral("bridge"), QLatin1String(BRIDGE_VERSION)},
                                               {QStringLiteral("kdenlive"), QCoreApplication::applicationVersion()},
-                                              {QStringLiteral("exe"), QCoreApplication::applicationFilePath()}})
+                                              {QStringLiteral("exe"), program()}})
                         .toJson(QJsonDocument::Compact));
         }
     }
@@ -1116,7 +1137,7 @@ private:
         }
         if (!m_enabled) {
             fail(QStringLiteral("switched_off"),
-                 QStringLiteral("Claude is switched off in Kdenlive. Click the \"Claude: off\" button at the bottom of the Kdenlive window to switch it on."));
+                 QStringLiteral("Claude is switched off in Kdenlive. Click the \"Claude: off\" button in the Kdenlive toolbar to switch it on."));
         }
         if (m_inside) {
             return;
@@ -1149,7 +1170,7 @@ private:
                                {QStringLiteral("protocol"), PROTOCOL},
                                {QStringLiteral("kdenlive"), QCoreApplication::applicationVersion()},
                                {QStringLiteral("qt"), QLatin1String(qVersion())},
-                               {QStringLiteral("exe"), QCoreApplication::applicationFilePath()},
+                               {QStringLiteral("exe"), program()},
                                {QStringLiteral("pid"), qint64(QCoreApplication::applicationPid())},
                                {QStringLiteral("window"), w ? QJsonValue(w->windowTitle()) : QJsonValue::Null},
                                {QStringLiteral("modified"), w && w->isWindowModified()},
@@ -1181,6 +1202,12 @@ private:
         }
         if (method == QLatin1String("undo_state")) {
             return undoState();
+        }
+        if (method == QLatin1String("snapshot")) {
+            return snapshot(p.value(QStringLiteral("to")).toString(), p.value(QStringLiteral("keep")).toBool());
+        }
+        if (method == QLatin1String("here")) {
+            return here();
         }
         if (method == QLatin1String("clip_xml")) {
             return clipXml(p.value(QStringLiteral("clip")).toInt());
@@ -1370,6 +1397,102 @@ private:
             out.append(o);
         }
         return out;
+    }
+
+    // What the user points at: the playhead, the selected clips, the in/out zone.
+    static QJsonValue here()
+    {
+        QObject *timeline = resolve(QStringLiteral("timeline"));
+        const auto l = descendants(resolve(QStringLiteral("projectmonitor")), "MonitorProxy");
+        return QJsonObject{{QStringLiteral("playhead"), l.isEmpty() ? QJsonValue() : toJson(l.first()->property("position"))},
+                           {QStringLiteral("selection"), toJson(timeline->property("selection"))},
+                           {QStringLiteral("zone"), QJsonArray{toJson(timeline->property("zoneIn")), toJson(timeline->property("zoneOut"))}}};
+    }
+
+    // Writes the project as it is on screen to a temporary folder and returns the file's path. "Save a copy"
+    // is Kdenlive's only way to do this, and it is meant for people: it pauses playback, moves the
+    // folder the next Open dialog starts in and drops a pending autosave. All of that is kept from
+    // the user here. (KDE leaves files in the temporary folder out of the recent files list.)
+    // Subtitles are written next to the project, so each copy has a folder of its own. With "to" the
+    // copy also goes there; "keep" is for copies another program reads for a while, such as a render.
+    static QJsonValue snapshot(const QString &to, bool keep)
+    {
+        QObject *manager = resolve(QStringLiteral("projectmanager"));
+        const QDir root(QDir(QDir::tempPath()).filePath(QStringLiteral("kdenlive-claude")));
+        const auto old = root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QFileInfo &f : old) {
+            const qint64 age = f.lastModified().secsTo(QDateTime::currentDateTime());
+            if (age > (f.fileName().startsWith(QLatin1String("keep")) ? 48 * 3600 : 60)) {
+                QDir(f.absoluteFilePath()).removeRecursively();
+            }
+        }
+        const QString folder = root.filePath((keep ? QStringLiteral("keep-") : QStringLiteral("live-")) + QUuid::createUuid().toString(QUuid::WithoutBraces));
+        if (!QDir().mkpath(folder)) {
+            fail(QStringLiteral("no_snapshot"), QStringLiteral("Could not create the temporary folder %1.").arg(folder));
+        }
+        const QString path = QDir(folder).filePath(to.isEmpty() ? QStringLiteral("project.kdenlive") : QFileInfo(to).fileName());
+
+        // A monitor only pauses if its button says it is playing.
+        QList<QObject *> playing;
+        for (const QString &name : {QStringLiteral("projectmonitor"), QStringLiteral("clipmonitor")}) {
+            QObject *monitor = monitorWidget(name.toLatin1().constData());
+            const auto buttons = monitor ? descendants(monitor, "KDualAction") : QList<QObject *>();
+            for (QObject *b : buttons) {
+                auto *a = qobject_cast<QAction *>(b);
+                if (a && a->icon().name() == QLatin1String("media-playback-pause")) {
+                    playing.append(monitor);
+                    break;
+                }
+            }
+        }
+        const auto say = [&playing](bool on) {
+            for (QObject *monitor : std::as_const(playing)) {
+                QMetaObject::invokeMethod(monitor, "updatePlayAction", Qt::DirectConnection, Q_ARG(bool, on));
+            }
+        };
+
+        using Dir = QString (*)(const QString &);
+        using Add = void (*)(const QString &, const QString &);
+#ifdef Q_OS_WIN
+        QLibrary kio(QStringLiteral("libKF6KIOFileWidgets"));
+#else
+        QLibrary kio(QStringLiteral("KF6KIOFileWidgets"), 6);
+#endif
+        const auto dir = reinterpret_cast<Dir>(kio.resolve("_ZN11KRecentDirs3dirERK7QString"));
+        const auto add = reinterpret_cast<Add>(kio.resolve("_ZN11KRecentDirs3addERK7QStringS2_"));
+        const QString key = QStringLiteral(":KdenliveProjectsFolder");
+        const QString lastUsed = dir && add ? dir(key) : QString();
+
+        say(false);
+        bool ok = false;
+        try {
+            ok = invoke(manager, QStringLiteral("saveFileAs"), QJsonArray{path, true, true}).toBool();
+        } catch (...) {
+            say(true);
+            throw;
+        }
+        say(true);
+        if (!lastUsed.isEmpty()) {
+            add(key, lastUsed);
+        }
+        if (requireMainWindow()->isWindowModified()) {
+            QMetaObject::invokeMethod(manager, "slotStartAutoSave", Qt::DirectConnection);
+        }
+        if (!ok || !QFile::exists(path)) {
+            fail(QStringLiteral("no_snapshot"), QStringLiteral("Kdenlive could not write a copy of the project."));
+        }
+        if (to.isEmpty()) {
+            return path;
+        }
+        const QDir target = QFileInfo(to).dir();
+        const auto written = QDir(folder).entryInfoList(QDir::Files);
+        for (const QFileInfo &f : written) {
+            const QString copy = target.filePath(f.fileName());
+            if (!QFile::copy(f.absoluteFilePath(), copy)) {
+                fail(QStringLiteral("no_snapshot"), QStringLiteral("Could not write %1.").arg(copy));
+            }
+        }
+        return to;
     }
 
     static QJsonValue undoState()
@@ -1562,7 +1685,7 @@ public:
     QObject *create(const QString &key, const QString &) override
     {
         // The variables are inherited by Kdenlive's helpers (renderer, Glaxnimate, ...): stay out of those.
-        const QString exe = QFileInfo(QCoreApplication::applicationFilePath()).completeBaseName().toLower();
+        const QString exe = QFileInfo(program()).completeBaseName().toLower();
         if (key.compare(QLatin1String("claudebridge"), Qt::CaseInsensitive) != 0 || exe != QLatin1String("kdenlive")) {
             return nullptr;
         }

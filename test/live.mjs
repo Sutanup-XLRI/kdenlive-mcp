@@ -1,5 +1,5 @@
 // Checks the whole chain against a real, running Kdenlive with an EMPTY, unsaved project:
-//   node test/live.mjs [edits|pictures]
+//   node test/live.mjs [edits|pictures] [part of a check's name]
 // It makes its own test clips, and refuses to touch a project that has anything in it.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -29,6 +29,7 @@ async function tool(name, args) {
 let passed = 0;
 const failed = [];
 async function check(name, f) {
+  if (process.argv[3] && !name.includes(process.argv[3])) return;
   const t = Date.now();
   try {
     await f();
@@ -51,7 +52,7 @@ const bad = async (name, args, want) => {
   assert.match(r.text, want);
 };
 const edit = (label, ...ops) => ({ label, ops });
-const state = async () => (await good('timeline', {})).text.split('\nBin:')[0].replace(' (unsaved changes)', '');
+const state = async () => (await good('timeline', {})).text.split('\nBin:')[0].replace(' (unsaved changes)', '').replace(/\nThe user's playhead.*/, '');
 
 const part = process.argv[2] || 'all';
 await rq('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'live-test', version: '1' } });
@@ -142,6 +143,13 @@ if (part !== 'pictures') {
     const r = await Promise.all(['One', 'Two', 'Three'].map((agent, n) => tool('edit', { agent, label: `job ${n}`, ops: [{ do: 'marker', at: 20 + n, text: agent }] })));
     for (const x of r) assert.ok(x.ok, x.text);
     await good('kdenlive', { do: 'status' }, /Claude \(One\): job 0/, /Claude \(Two\): job 1/, /Claude \(Three\): job 2/);
+  });
+  await check('the playhead and the selected clip', async () => {
+    await good('kdenlive', { do: 'goto', at: 2 });
+    const id = +(await good('timeline', { bin: false })).text.match(/V2[^\n]*\n\s*#(\d+)/)[1];
+    await good('advanced', { do: 'call', object: 'model', name: 'requestAddToSelection', args: [id, true, true] });
+    await good('timeline', {}, /playhead is at 0:02, selected: #\d+ [^,\n]+, in\/out zone/);
+    await good('edit', edit('here', { do: 'marker', at: 'playhead', text: 'here' }, { do: 'animate', clip: 'selected', in: 'fade' }), /marker "here" at 0:02/, new RegExp(`animated #${id} `));
   });
   await check('undoing everything gives back the start', async () => {
     await good('kdenlive', { do: 'undo', steps: 200 });

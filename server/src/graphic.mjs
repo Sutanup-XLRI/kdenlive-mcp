@@ -5,7 +5,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
-import WebSocket from 'ws';
 import { KdenliveError } from './bridge.mjs';
 import { scratch, tool } from './launch.mjs';
 import { freeName, mediaFolder } from './look.mjs';
@@ -25,29 +24,43 @@ function browser() {
   return hit || refuse('Microsoft Edge or Google Chrome is needed for this kind of graphic, and neither was found.');
 }
 
+// The browser is driven through two private pipes: no network port, nothing for a firewall to ask about.
 class Page {
   #id = 0;
   #wait = new Map();
-  constructor(ws) {
-    this.ws = ws;
-    ws.on('message', (d) => {
-      const m = JSON.parse(d);
-      const w = this.#wait.get(m.id);
-      if (w) {
-        this.#wait.delete(m.id);
-        m.error ? w.reject(new Error(m.error.message)) : w.resolve(m.result);
-      }
-    });
-    ws.on('close', () => {
-      for (const w of this.#wait.values()) w.reject(new Error('the browser closed'));
+  #rest = [];
+  constructor(process) {
+    this.process = process;
+    const [, , , input, output] = process.stdio;
+    this.input = input;
+    input.on('error', () => {});
+    output.on('error', () => {});
+    output.on('data', (d) => this.#read(d));
+    const gone = () => {
+      this.gone = true;
+      for (const w of this.#wait.values()) w.reject(new KdenliveError('refused', 'The browser that draws the graphic closed.'));
       this.#wait.clear();
-    });
+    };
+    process.on('error', gone);
+    process.on('exit', gone);
+  }
+  // Messages end with a zero byte and can span many chunks.
+  #read(d) {
+    for (let end; (end = d.indexOf(0)) >= 0; d = d.subarray(end + 1)) {
+      const m = JSON.parse(Buffer.concat([...this.#rest, d.subarray(0, end)]).toString());
+      this.#rest = [];
+      const w = this.#wait.get(m.id);
+      this.#wait.delete(m.id);
+      if (w) m.error ? w.reject(new Error(m.error.message)) : w.resolve(m.result);
+    }
+    if (d.length) this.#rest.push(d);
   }
   send(method, params = {}) {
     return new Promise((resolve, reject) => {
+      if (this.gone) return reject(new KdenliveError('refused', 'The browser that draws the graphic closed.'));
       const id = ++this.#id;
       this.#wait.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      this.input.write(JSON.stringify({ id, method, params, sessionId: this.session }) + '\0');
     });
   }
   async eval(expression) {
@@ -58,22 +71,20 @@ class Page {
 }
 
 async function openPage(dir, W, H) {
-  const profile = path.join(dir, 'browser');
-  const p = spawn(browser(), ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--hide-scrollbars', '--force-color-profile=srgb', `--window-size=${W},${H}`, ...(process.getuid?.() === 0 ? ['--no-sandbox'] : []), 'about:blank'], { stdio: 'ignore', windowsHide: true });
-  const file = path.join(profile, 'DevToolsActivePort');
-  for (let i = 0; i < 150; i++) {
-    await sleep(100);
-    if (p.exitCode !== null) break;
-    const port = fs.existsSync(file) && parseInt(fs.readFileSync(file, 'utf8'), 10);
-    if (!port) continue;
-    const pages = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json()).catch(() => []);
-    const page = pages.find((x) => x.type === 'page');
-    if (!page) continue;
-    const ws = new WebSocket(page.webSocketDebuggerUrl, { perMessageDeflate: false, maxPayload: 256 << 20 });
-    await new Promise((resolve, reject) => ws.once('open', resolve).once('error', reject));
-    return { page: new Page(ws), process: p };
-  }
-  p.kill();
+  const flags = ['--headless=new', '--remote-debugging-pipe', `--user-data-dir=${path.join(dir, 'browser')}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--hide-scrollbars', '--force-color-profile=srgb', `--window-size=${W},${H}`];
+  if (process.getuid?.() === 0) flags.push('--no-sandbox');
+  const page = new Page(spawn(browser(), [...flags, 'about:blank'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true }));
+  const start = (async () => {
+    for (;;) {
+      const target = (await page.send('Target.getTargets')).targetInfos.find((t) => t.type === 'page');
+      if (target) return (await page.send('Target.attachToTarget', { targetId: target.targetId, flatten: true })).sessionId;
+      await sleep(100);
+    }
+  })();
+  start.catch(() => {});
+  page.session = await Promise.race([start, sleep(20000)]).catch(() => null);
+  if (page.session) return page;
+  page.process.kill();
   return refuse('The browser did not start.');
 }
 
@@ -97,11 +108,10 @@ export async function graphic(c, { html, duration, name }) {
   const src = path.join(dir, 'graphic.html');
   fs.writeFileSync(src, doc);
   const out = freeName(mediaFolder(c), name || 'graphic', '.mov');
-  let b;
+  let page;
   let enc;
   try {
-    b = await openPage(dir, W, H);
-    const { page } = b;
+    page = await openPage(dir, W, H);
     await page.send('Page.enable');
     await page.send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false });
     await page.send('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } });
@@ -128,8 +138,7 @@ export async function graphic(c, { html, duration, name }) {
     fs.rmSync(out, { force: true });
     throw e;
   } finally {
-    b?.page.ws.close();
-    b?.process.kill();
+    page?.process.kill();
     await sleep(200);
     try {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

@@ -11,7 +11,7 @@ import { edit } from './edit.mjs';
 import { graphic } from './graphic.mjs';
 import { open, sweepScratch } from './launch.mjs';
 import { background, frames, render, renderStatus } from './look.mjs';
-import { backupOnce, describeBin, describeTimeline, projectInfo, projectName, readProject, readTimeline } from './project.mjs';
+import { backupOnce, describeBin, describeTimeline, projectInfo, projectName, readProject, readTimeline, resolveHere, selected } from './project.mjs';
 import { fmt, toFrames } from './time.mjs';
 
 const VERSION = '1.0.0';
@@ -26,7 +26,7 @@ const INSTRUCTIONS = `You are editing inside the Kdenlive window the user has op
 - Several edit calls may run in parallel; give each a short agent name (e.g. "Transitions") so the user sees who changed what.`;
 
 const time = { type: ['number', 'string'] };
-const OPS = `Ops, in order. Times: seconds (12.5), "m:ss.cc", "h:mm:ss" or frames ("120f"). clip = id (8), "V1@12.5" (track@time) or "last" (just placed). [x] = optional.
+const OPS = `Ops, in order. Times: seconds (12.5), "m:ss.cc", "h:mm:ss" or frames ("120f"). "playhead" = where the user is now. clip = id (8), "V1@12.5" (track@time), "last" (just placed) or "selected" (what the user has selected). [x] = optional.
 place {clip: bin id/name | file: full path, track, at: time|"end", [in, out | length], [only:"video"|"audio"], [room:"push"|"replace"]}
 title {text, at, [length=4, track="V2", position:"center"|"lower-third"|"top"|"bottom"|"upper-third"|%, size, font, color, align, box:color, outline, shadow:false, typewriter:frames per letter]}
 cut {at: time|[times], [track|clip]}  – default: all unlocked tracks
@@ -46,7 +46,7 @@ const TOOLS = [
   {
     name: 'timeline',
     title: 'Read the timeline',
-    description: 'What is in the project open in Kdenlive right now: tracks, clips (#id name start–end, source start, fades, effects), markers and the bin.',
+    description: 'What is in the project open in Kdenlive right now: the user\'s playhead, selected clips and in/out zone, tracks, clips (#id name start–end, source start, fades, effects), markers and the bin.',
     inputSchema: { type: 'object', properties: { from: time, to: time, bin: { type: 'boolean', description: 'include the project bin (default true)' } } },
     annotations: { readOnlyHint: true },
   },
@@ -68,7 +68,7 @@ const TOOLS = [
   {
     name: 'look',
     title: 'See the picture',
-    description: 'See the finished picture at one or more timeline times (up to 9, as one contact sheet), or the Kdenlive window itself. Does not move the user\'s playhead.',
+    description: 'See the finished picture at one or more timeline times or at "playhead" (up to 9, as one contact sheet), or the Kdenlive window itself. Does not move the user\'s playhead.',
     inputSchema: { type: 'object', properties: { at: { type: 'array', items: time, maxItems: 9 }, width: { type: 'integer', description: 'pixels per picture (default 768, or 480 for several)' }, window: { type: 'boolean' } } },
     annotations: { readOnlyHint: true },
   },
@@ -156,6 +156,9 @@ async function readTimelineTool(a) {
     const tl = await readTimeline(c);
     const end = Math.max(0, ...tl.items.map((i) => i.end));
     const out = [`${projectName(c)}${c.info.modified ? ' (unsaved changes)' : ''}: ${p.W}x${p.H}, ${+p.fps.toFixed(3)} fps, length ${fmt(end, p.fps)}`];
+    const here = await c.request('here');
+    const picked = selected(tl, here);
+    out.push(`The user's playhead is at ${fmt(here.playhead ?? 0, p.fps)}, selected: ${picked.slice(0, 20).map((i) => `#${i.id} ${i.name}`).join(', ') || 'nothing'}${picked.length > 20 ? ` …${picked.length - 20} more` : ''}, in/out zone ${fmt(here.zone[0], p.fps)}–${fmt(here.zone[1], p.fps)}`);
     out.push(describeTimeline(tl, p.fps, { from: seconds(a, p.fps, 'from', 0), to: seconds(a, p.fps, 'to', Infinity) }));
     const guides = await c.request('model', { object: 'guides', numbered: { text: 257, frame: 259 }, depth: 0 }).catch(() => []);
     const marks = (guides || []).filter((g) => Number.isFinite(g.frame));
@@ -171,7 +174,7 @@ async function readTimelineTool(a) {
 async function editTool(a) {
   return withKdenlive(async (c) => {
     await safely(c);
-    return andCopy((await edit(c, a)).join('\n'));
+    return andCopy((await edit(c, await resolveHere(c, a))).join('\n'));
   });
 }
 
@@ -181,7 +184,8 @@ async function lookTool(a) {
       const r = await c.request('screenshot', { what: 'window', max_width: a.width ?? 1400 }, 20000);
       return [{ type: 'image', data: r.png ?? r.data, mimeType: 'image/png' }];
     }
-    const r = await frames(c, a.at, a.width);
+    const { at } = await resolveHere(c, { at: a.at });
+    const r = await frames(c, at, a.width);
     return [{ type: 'text', text: r.text }, { type: 'image', data: r.data, mimeType: r.mimeType }];
   });
 }
@@ -191,6 +195,7 @@ async function graphicTool(a) {
   const job = background(`the graphic "${a.name || 'graphic'}"`, async () => {
     const drawn = await withKdenlive(async (c) => {
       await safely(c);
+      a = await resolveHere(c, a);
       return graphic(c, a);
     });
     try {
@@ -238,7 +243,7 @@ async function kdenliveTool(a) {
       }
       case 'goto': {
         const { fps } = await projectInfo(c);
-        const f = toFrames(a.at, fps);
+        const f = toFrames((await resolveHere(c, { at: a.at })).at, fps);
         await c.call('timeline', 'setPosition', f);
         return `The playhead is at ${fmt(f, fps)}.`;
       }
@@ -271,7 +276,7 @@ async function kdenliveTool(a) {
         return 'In the bin:\n' + describeBin(Object.values(got), ed.fps);
       }
       case 'render':
-        return render(c, { from: a.from, to: a.to, file: a.path, height: a.height });
+        return render(c, { ...(await resolveHere(c, { from: a.from, to: a.to })), file: a.path, height: a.height });
       case 'dialog': {
         for (const [name, value] of Object.entries(a.set || {})) await c.send('dialog_set', { name, value });
         if (a.button) await c.send('dialog_click', { button: a.button });

@@ -3,18 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HOME, KdenliveError } from './bridge.mjs';
 import { attrs, unescape } from './effects.mjs';
-import { scratch } from './launch.mjs';
 import { fmt, toFrames } from './time.mjs';
 
 const ROLES = ['item', 'name', 'binId', 'start', 'duration', 'in', 'out', 'audio', 'trackTag', 'grouped', 'disabled', 'locked', 'effectNames', 'speed', 'fadeIn', 'fadeOut', 'mixDuration', 'clipState', 'clipStatus'];
-let counter = 0;
-
 // A copy of the project exactly as it is on screen; the open document and its file stay untouched.
-export async function snapshot(c, file = scratch(`live-${process.pid}-${++counter}.kdenlive`)) {
-  const ok = await c.request('call', { object: 'projectmanager', name: 'saveFileAs', args: [file, true, true] }, 60000);
-  if (!ok || !fs.existsSync(file)) throw new KdenliveError('no_snapshot', 'Kdenlive could not write a copy of the project.');
-  return file;
-}
+// Each copy has a temporary folder to itself, which `drop` removes (the bridge tidies up any left over).
+export const snapshot = (c, options = {}) => c.request('snapshot', options, 60000);
+export const drop = (file) => /^(live|keep)-/.test(path.basename(path.dirname(file))) && fs.rmSync(path.dirname(file), { recursive: true, force: true });
 
 export function readSnapshot(xml) {
   const p = attrs(xml.match(/<profile\b([^>]*)\/?>/)?.[1] || '');
@@ -29,9 +24,19 @@ export function readSnapshot(xml) {
     const service = props.mlt_service || '';
     const stream = (k) => props[k] !== undefined && +props[k] >= 0;
     const kind = m[1] === 'tractor' ? 'sequence' : service.startsWith('avformat') ? (stream('video_index') ? (stream('audio_index') ? 'video+audio' : 'video') : 'audio') : service === 'kdenlivetitle' ? 'title' : /qimage|pixbuf/.test(service) ? 'image' : service.split('-')[0] || 'clip';
-    bin.set(id, { id, name: props['kdenlive:clipname'] || path.basename((props.resource || id).replace(/\\/g, '/')), kind, length, file: props.resource || '' });
+    bin.set(id, { id, name: props['kdenlive:clipname'] || path.basename((props.resource || id).replace(/\\/g, '/')), kind, length, file: props.resource || '', sound: soundStreams(props, kind) });
   }
   return { fps, W: +p.width, H: +p.height, bin: [...bin.values()].sort((a, b) => a.id - b.id) };
+}
+
+// The numbers of the sound streams Kdenlive uses from a file.
+function soundStreams(props, kind) {
+  if (kind === 'sequence') return [0];
+  if (!kind.endsWith('audio')) return [];
+  const active = props['kdenlive:active_streams'];
+  if (active) return active.split(';').map(Number).filter((n) => n >= 0);
+  const all = Object.keys(props).filter((k) => /^meta\.media\.\d+\.stream\.type$/.test(k) && props[k] === 'audio');
+  return all.length ? all.map((k) => +k.split('.')[2]) : [+props.audio_index];
 }
 
 const clock = (s, fps) => {
@@ -48,7 +53,7 @@ export async function readProject(c) {
   try {
     return readSnapshot(fs.readFileSync(file, 'utf8'));
   } finally {
-    fs.rmSync(file, { force: true });
+    drop(file);
   }
 }
 
@@ -91,6 +96,32 @@ export async function readTimeline(c) {
     }
   }
   return { tracks: all, items };
+}
+
+// The clips the user has selected; a picture and its own sound count as one.
+export const selected = (tl, here) => {
+  const ids = new Set(here.selection);
+  return tl.items.filter((i) => ids.has(i.id) && !(i.audioTrack && i.partner && ids.has(i.partner.id)));
+};
+
+// Lets a request say "playhead" for a time and "selected" for a clip.
+export async function resolveHere(c, args) {
+  if (!/playhead|"selected"/.test(JSON.stringify(args))) return args;
+  const here = await c.request('here');
+  const picked = selected(await readTimeline(c), here).map((i) => i.id);
+  const walk = (v, key) => {
+    if (Array.isArray(v)) return v.flatMap((x) => (key === 'clip' && x === 'selected' ? walk(x, key) : [walk(x, key)]));
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x, k)]));
+    if (typeof v !== 'string' || ['text', 'html', 'name', 'label', 'agent'].includes(key)) return v;
+    if (key === 'clip' && v === 'selected') {
+      if (!picked.length) throw new KdenliveError('refused', 'The user has no clip selected in the timeline.');
+      return picked.length === 1 ? picked[0] : picked;
+    }
+    if (!/^(\w+@)?playhead$/.test(v)) return v;
+    if (!Number.isFinite(here.playhead)) throw new KdenliveError('refused', 'Kdenlive does not say where the playhead is.');
+    return v.replace('playhead', `${here.playhead}f`);
+  };
+  return walk(args);
 }
 
 export function describeItem(i, fps, { lane = false } = {}) {
@@ -139,7 +170,7 @@ export async function backupOnce(c) {
   fs.mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
   const file = path.join(dir, `${projectName(c).replace(/\.kdenlive$/i, '').replace(/[^\p{L}\p{M}\p{N} _.-]/gu, '_')}-${stamp}.kdenlive`);
-  await snapshot(c, file);
+  await snapshot(c, { to: file });
   saved.add(key);
   const old = fs.readdirSync(dir).filter((f) => f.endsWith('.kdenlive')).map((f) => path.join(dir, f)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
   for (const f of old.slice(50)) fs.rmSync(f, { force: true });

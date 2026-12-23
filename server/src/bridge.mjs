@@ -164,7 +164,7 @@ export function dialogText(d) {
 export async function connect() {
   const c = await Connection.open();
   if (!c) throw new KdenliveError('not_connected', 'Kdenlive is not open with Claude switched on. Use kdenlive {do:"open"} to start it.');
-  const p = await c.send('ping', {}, 4000);
+  const p = await c.send('ping', {}, 25000); // a large project can take this long to open
   if (p.protocol !== PROTOCOL) {
     c.close();
     throw new KdenliveError('old_bridge', 'The Claude extension was updated while Kdenlive was open. Save the project and restart Kdenlive.');

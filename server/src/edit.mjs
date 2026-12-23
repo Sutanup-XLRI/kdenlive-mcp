@@ -8,7 +8,7 @@ import { isAnimated } from './catalog.mjs';
 import { effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
 import { EASE } from './animate.mjs';
 import { freeName, mediaFolder } from './look.mjs';
-import { describeItem, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
+import { describeItem, drop, projectInfo, readProject, readTimeline, snapshot } from './project.mjs';
 import { fmt, toFrames } from './time.mjs';
 import { titleXml } from './title.mjs';
 
@@ -128,6 +128,8 @@ export class Editor {
     const mode = o.only === 'video' ? 'V' : o.only === 'audio' || (t.audio && src.kind === 'video+audio') ? 'A' : '';
     const whole = still && len <= src.length;
     const spec = `${mode}${src.id}` + (still && !whole ? '' : `/${from}/${from + len - 1}`);
+    // Before 26.04, Kdenlive adds the sound only for the clip that is selected in its bin.
+    if (parseFloat(this.c.info.kdenlive) < 26 && !mode) await this.call('bin', 'setupTargets', src.kind.startsWith('video') || src.kind === 'sequence', Object.fromEntries(src.sound.map((n) => [n, ''])));
     const id = await this.call('timeline', 'insertClip', t.id, at, spec, true, true, false);
     if (!(id > -1)) {
       const there = this.tl.tracks.find((x) => x.id === t.id).items.filter((i) => i.start < at + len && i.end > at);
@@ -397,7 +399,7 @@ export class Editor {
       try {
         off = effectsOff(fs.readFileSync(file, 'utf8'), this.fps, { start: i.start, duration: i.duration, binId: i.binId, ids: scene.effects.map((e) => e.attrs.id) });
       } finally {
-        fs.rmSync(file, { force: true });
+        drop(file);
       }
       if (!off) refuse(`Kdenlive does not say which effects of ${i.name} are switched on, so changing them could switch one back on. Ask the user to do this one.`);
     }
