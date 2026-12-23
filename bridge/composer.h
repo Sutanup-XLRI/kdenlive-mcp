@@ -443,7 +443,8 @@ private:
         const QString text = input->toPlainText().trimmed();
         if (!text.isEmpty() || !m_things.isEmpty()) {
             m_picker->hide();
-            send(text, m_things);
+            const QList<Thing> things = m_things; // the box is emptied while it is being sent
+            send(text, things);
         }
     }
 

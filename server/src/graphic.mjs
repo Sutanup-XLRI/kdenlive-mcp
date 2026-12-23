@@ -458,7 +458,9 @@ export async function graphic(c, a, watch = () => {}) {
           if (!enc.stdin.write(data)) await Promise.race([new Promise((r) => enc.stdin.once('drain', r)), ended]);
         }
         if (enc.exitCode !== null) refuse(`The graphic could not be saved: ${err.trim().slice(-300)}`);
-        const news = Date.now() - shown > 250;
+        // The picture that stays in the chat is from the middle: at the end most graphics fade out.
+        const middle = Math.floor(total * 0.6);
+        const news = i === middle || (i < middle && Date.now() - shown > 250);
         if (news) shown = Date.now();
         watch((i + 1) / total, news ? picture : undefined);
       },

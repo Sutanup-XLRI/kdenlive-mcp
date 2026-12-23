@@ -1136,10 +1136,7 @@ private:
         const QJsonObject account = a.value(s("account")).toObject();
         const bool own = account.value(s("apiProvider")).toString(s("firstParty")) == s("firstParty");
         if (own && account.value(s("tokenSource")).toString() == s("none") && account.value(s("apiKeySource")).toString(s("none")) == s("none")) {
-            m_signedOut = true;
-            if (!m_outbox.isEmpty()) {
-                signedOut();
-            }
+            signedOut();
             return;
         }
         refreshConnectors();
@@ -1231,12 +1228,18 @@ private:
         m_signedOut = true;
         closeAll(false);
         setBusy(false);
+        if (m_signIn) {
+            m_signIn->hide();
+            m_signIn->deleteLater();
+        }
+        const QPointer<QWidget> hello = std::exchange(m_greeting, nullptr); // goes on saying what can be done here
         QPointer<Card> c = note(s("Sign in once, so that this chat can use your Claude account. Your browser opens and asks you to confirm."), s("Sign in"), [this]() {
             console({s("auth"), s("login")});
             awaitSignIn(100);
         });
         c->setObjectName(s("claude_sign_in"));
         m_signIn = c;
+        m_greeting = hello;
     }
 
     void awaitSignIn(int tries)
@@ -1726,7 +1729,8 @@ private:
             : in.contains(s("file_path"))             ? QDir::toNativeSeparators(in.value(s("file_path")).toString())
             : in.contains(s("url"))                   ? in.value(s("url")).toString()
                                                       : QString::fromUtf8(QJsonDocument(in).toJson()).trimmed();
-        if (!about.isEmpty() && about != n.text) {
+        const auto path = [](QString p) { return QDir::cleanPath(QDir::fromNativeSeparators(p.startsWith(QLatin1Char('~')) ? p.replace(0, 1, QDir::homePath()) : p)); };
+        if (!about.isEmpty() && about != n.text && path(about) != path(details)) {
             c->words(about, true);
         }
         if (details != s("{}")) {
