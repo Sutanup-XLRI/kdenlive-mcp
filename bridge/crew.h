@@ -799,7 +799,6 @@ public:
         m_tick.setTimerType(Qt::PreciseTimer);
         QObject::connect(&m_tick, &QTimer::timeout, this, [this]() { advance(); });
         qApp->installEventFilter(this);
-        m_touched.start();
 
         const QString name = s("kdenlive-claude-panel-%1").arg(QCoreApplication::applicationPid());
         QLocalServer::removeServer(name);
@@ -925,18 +924,13 @@ public:
 
     bool eventFilter(QObject *o, QEvent *e) override
     {
-        switch (e->type()) {
-        case QEvent::MouseButtonPress:
-        case QEvent::MouseMove:
-        case QEvent::Wheel:
-        case QEvent::KeyPress:
-            if (e->spontaneous()) { // by the user, not by a helper
-                m_touched.start();
-                m_scene.stay();
-            }
-            break;
-        default:
-            break;
+        // The timeline stays where the user puts it for a moment. Only by the user, not by a helper;
+        // writing in the chat or passing by with the mouse does not count.
+        const QEvent::Type t = e->type();
+        if ((t == QEvent::MouseButtonPress || t == QEvent::MouseMove || t == QEvent::Wheel || t == QEvent::KeyPress) && e->spontaneous() && o == m_scene.timeline()
+            && (t != QEvent::MouseMove || static_cast<QMouseEvent *>(e)->buttons() != Qt::NoButton)) {
+            m_touched.start();
+            m_scene.stay();
         }
         return QObject::eventFilter(o, e);
     }
@@ -1039,7 +1033,7 @@ private:
         p->where = where;
         p->fly(longest);
         // Bring it into view, unless the user is busy there or it was just moved for somebody else.
-        if (where.onTimeline() && m_touched.elapsed() > 2500 && (!m_moved.isValid() || m_moved.elapsed() > 1500 || m_pointers.size() == 1)) {
+        if (where.onTimeline() && (!m_touched.isValid() || m_touched.elapsed() > 2500) && (!m_moved.isValid() || m_moved.elapsed() > 1500 || m_pointers.size() == 1)) {
             if (m_scene.reveal(where)) {
                 m_moved.start();
             }
