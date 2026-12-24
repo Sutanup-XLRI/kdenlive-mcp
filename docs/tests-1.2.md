@@ -41,12 +41,14 @@ Four copies of Kdenlive were used: 25.12.3 and 26.08.1 on Linux, 26.04.3 and 26.
 - Opening Kdenlive in the second in which it was still closing ended in an error. It now waits and starts it.
 - Undoing an edit of hundreds of cuts was given up after a few seconds although Kdenlive was still at it.
 - A user name in other letters than Windows' own kept the add-on from being loaded.
-- On a screen at 125 %, both windows could come back with wrong widths after they had been minimized.
+- On a screen at 125 %, both windows could now and then come back with wrong widths after they had been minimized (once in 18 tries, never since).
 - A question of Kdenlive that stood in front of the welcome screen was not passed on.
 
 ## Known limits
 
 - On a screen of 1366x768, Kdenlive 26.12.0 cannot get narrow enough (952 pixels), so the two windows overlap by 86 pixels. 26.04.3 went down to 811 pixels on another screen and should fit.
+- With the chat inside Kdenlive open as well as Claude's window beside it, 26.12.0 needs 1223 pixels, so on a screen of 1536x864 the two overlap. With that chat closed they do not.
+- After an update the shortcut starts the earlier version until Claude has opened Kdenlive once. Claude notices and says what to do.
 - An hour of speech with hundreds of pauses takes about a minute, because every pause is a real cut.
 - When Kdenlive is very narrow, its toolbar hides **Claude chat** behind the » at its end.
 - Kdenlive 26.04.3 can hang in its own Quick Setup when it has never been started before (under Wine, also without this add-on).

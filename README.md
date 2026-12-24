@@ -8,7 +8,7 @@ Claude works inside the Kdenlive window you have open. The Claude Desktop chat y
 2. Download [`download/kdenlive-claude.mcpb`](download/kdenlive-claude.mcpb).
 3. In Claude Desktop, open **Settings > Extensions > Advanced settings > Install Extension…** and choose the file. (Double-clicking it, or dragging it into the Claude window, also works. In newer versions the page is under Settings > Desktop app > Extensions > Manage.) If you have an earlier version, this replaces it.
 4. Leave the "Kdenlive program" box empty unless Claude later says it cannot find Kdenlive.
-5. In a new chat in the **Code** tab, write: **Open Kdenlive.** Claude starts it and puts a **Kdenlive + Claude** shortcut on your desktop.
+5. In a new chat in the **Code** tab, write: **Open Kdenlive.** Claude starts it and puts a **Kdenlive + Claude** shortcut on your desktop. Do this after an update too: until then the shortcut still starts the earlier version.
 6. Give that chat a window of its own: hold **Ctrl** and click it in Claude's list on the left (or right-click it, **Open in**, **New window**). Kdenlive puts the new window at its side by itself.
 
 From then on, start Kdenlive with that shortcut. Opened the ordinary way, it has no Claude in it.
