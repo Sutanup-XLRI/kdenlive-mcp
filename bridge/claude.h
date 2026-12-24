@@ -20,6 +20,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QVersionNumber>
 
 #include <functional>
 
@@ -27,25 +28,85 @@
 #include <windows.h>
 #endif
 
-// The claude program: the one that ran the chat, a normal install, or the one inside Claude Desktop.
+static QString homeFolder()
+{
+    return QDir::homePath() + QStringLiteral("/.kdenlive-claude");
+}
+
+static QJsonObject readJson(const QString &file)
+{
+    QFile f(file);
+    return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object() : QJsonObject();
+}
+
+static void quietly(QProcess &p)
+{
+#ifdef Q_OS_WIN
+    p.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
+#else
+    Q_UNUSED(p)
+#endif
+}
+
+static QVersionNumber numberIn(const QString &text)
+{
+    static const QRegularExpression number(QStringLiteral("(\\d+)\\.(\\d+)\\.(\\d+)"));
+    QVersionNumber last;
+    for (auto it = number.globalMatch(text); it.hasNext();) {
+        last = QVersionNumber::fromString(it.next().captured());
+    }
+    return last;
+}
+
+// Which Claude Code this is. Mostly the place it is kept in says so.
+static QVersionNumber versionOf(const QString &exe)
+{
+    static QHash<QString, QVersionNumber> known;
+    const QFileInfo f(exe);
+    const QString key = exe + QString::number(f.lastModified().toMSecsSinceEpoch());
+    if (known.contains(key)) {
+        return known.value(key);
+    }
+    QVersionNumber v = numberIn(f.canonicalFilePath());
+    if (v.isNull()) {
+        // The installer copies the program out of a folder with one file for each version.
+        const auto kept = QDir(QDir::homePath() + QStringLiteral("/.local/share/claude/versions")).entryInfoList(QDir::Files);
+        for (const QFileInfo &k : kept) {
+            if (k.size() == f.size()) {
+                v = qMax(v, numberIn(k.fileName()));
+            }
+        }
+    }
+    if (v.isNull()) {
+        QProcess p;
+        quietly(p);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.remove(QStringLiteral("QT_PLUGIN_PATH"));
+        env.remove(QStringLiteral("QT_QPA_GENERIC_PLUGINS"));
+        p.setProcessEnvironment(env);
+        p.start(exe, {QStringLiteral("--version")});
+        if (p.waitForFinished(5000)) {
+            v = numberIn(QString::fromUtf8(p.readAllStandardOutput()));
+        } else {
+            p.kill();
+            p.waitForFinished(1000);
+        }
+    }
+    known.insert(key, v);
+    return v;
+}
+
+// The claude program. There can be several on one computer: the one that ran the chat, one that was
+// installed by itself, and those inside Claude Desktop, which keeps its own up to date. An old one
+// does not know the newest models, so the newest is the one to run.
 static QString findClaude(const QString &known)
 {
-    if (!known.isEmpty() && QFileInfo(known).isExecutable()) {
-        return known;
-    }
 #ifdef Q_OS_WIN
     const QString exe = QStringLiteral("claude.exe");
 #else
     const QString exe = QStringLiteral("claude");
 #endif
-    const QString own = QDir::homePath() + QStringLiteral("/.local/bin/") + exe;
-    if (QFileInfo(own).isExecutable()) {
-        return own;
-    }
-    const QString onPath = QStandardPaths::findExecutable(exe);
-    if (!onPath.isEmpty()) {
-        return onPath;
-    }
+    QStringList all{known, QDir::homePath() + QStringLiteral("/.local/bin/") + exe, QStandardPaths::findExecutable(exe)};
 #ifdef Q_OS_WIN
     QStringList roots{qEnvironmentVariable("APPDATA") + QStringLiteral("/Claude/claude-code")};
     const QDir packages(qEnvironmentVariable("LOCALAPPDATA") + QStringLiteral("/Packages"));
@@ -53,21 +114,27 @@ static QString findClaude(const QString &known)
     for (const QString &p : store) {
         roots << packages.filePath(p) + QStringLiteral("/LocalCache/Roaming/Claude/claude-code");
     }
-    QFileInfo best;
     for (const QString &r : std::as_const(roots)) {
         const auto versions = QDir(r).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
         for (const QFileInfo &v : versions) {
-            const QFileInfo f(v.filePath() + QStringLiteral("/claude.exe"));
-            if (f.isExecutable() && (!best.exists() || f.lastModified() > best.lastModified())) {
-                best = f;
-            }
+            all << v.filePath() + QStringLiteral("/claude.exe");
         }
     }
-    if (best.exists()) {
-        return best.filePath();
-    }
 #endif
-    return {};
+    QString best;
+    QVersionNumber newest;
+    for (const QString &f : std::as_const(all)) {
+        const QFileInfo i(f);
+        if (f.isEmpty() || !i.isFile() || !i.isExecutable()) {
+            continue;
+        }
+        const QVersionNumber v = versionOf(f);
+        if (best.isEmpty() || v > newest) {
+            best = f;
+            newest = v;
+        }
+    }
+    return best;
 }
 
 class Claude : public QObject
@@ -103,9 +170,7 @@ public:
         auto *p = new QProcess(this);
         p->setProcessEnvironment(env);
         p->setWorkingDirectory(folder);
-#ifdef Q_OS_WIN
-        p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
-#endif
+        quietly(*p);
         QObject::connect(p, &QProcess::readyReadStandardOutput, this, [this, p]() {
             if (p == m_process) {
                 read();

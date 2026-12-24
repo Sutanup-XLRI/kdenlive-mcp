@@ -402,10 +402,6 @@ export async function open({ project, fresh, said }) {
       const { W, H, fps } = await projectInfo(c);
       if (W !== fresh.w || H !== fresh.h || Math.abs(fps - fresh.num / fresh.den) > 0.01) notes.push(`Careful: Kdenlive made it ${describeFormat({ w: W, h: H, num: fps })} instead of ${describeFormat(fresh)}.`);
     }
-    if (fetching) {
-      await Promise.race([fetching, sleep(30000)]);
-      if (noNode) notes.push(`The chat inside Kdenlive needs Node.js, and it could not be downloaded (${noNode}). Everything else works without it.`);
-    }
     return { c, notes };
   } catch (e) {
     c.close();

@@ -785,6 +785,7 @@ public:
     std::function<void(const QString &key, const QPixmap &picture)> pictured;
     // Set by the hands, which work everywhere but on the timeline.
     std::function<void(QLocalSocket *from, const QString &who, const QJsonObject &ask)> hands;
+    std::function<QJsonObject()> beside; // the chat that opened Kdenlive wants its window at the side
 
     explicit Crew(QMainWindow *window)
         : QObject(window)
@@ -1228,6 +1229,12 @@ private:
         }
         if (what == s("answer")) {
             answered(o.value(s("id")).toInt(), o);
+            return;
+        }
+        if (what == s("beside")) {
+            QJsonObject a = beside ? beside() : QJsonObject();
+            a.insert(s("reply"), o.value(s("id")));
+            from->write(QJsonDocument(a).toJson(QJsonDocument::Compact) + '\n');
             return;
         }
         if (what == s("hands")) {

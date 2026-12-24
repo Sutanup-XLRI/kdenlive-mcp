@@ -14,6 +14,7 @@
 #include "crew.h"
 #include "hands.h"
 
+#include "beside.h"
 #include "claude.h"
 #include "composer.h"
 #include "look.h"
@@ -30,17 +31,6 @@
 #include <QUrlQuery>
 
 static const char *SERVER = "mcp__kdenlive__";
-
-static QString homeFolder()
-{
-    return QDir::homePath() + s("/.kdenlive-claude");
-}
-
-static QJsonObject readJson(const QString &file)
-{
-    QFile f(file);
-    return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.readAll()).object() : QJsonObject();
-}
 
 // ---------------------------------------------------------------- what a step is called
 
@@ -302,6 +292,7 @@ private:
 
     // how Claude is set
     QString m_model;
+    QString m_exact; // its full name, as Claude Code gives it
     QString m_effort;
     QJsonArray m_models;
     QJsonArray m_connectors;
@@ -996,6 +987,20 @@ private:
             m_sheet->heading(s("Your plan"));
             m_sheet->heading(used.join(QLatin1Char('\n')));
         }
+        // The models come from the user's Claude Code: which one that is, and how to get the next ones.
+        const QString exe = findClaude(readJson(homeFolder() + s("/panel.json")).value(s("claude")).toString());
+        if (exe.isEmpty()) {
+            return;
+        }
+        m_sheet->heading(s("Claude Code ") + versionOf(exe).toString() + (m_exact.isEmpty() ? QString() : s(" · ") + m_exact));
+        if (!exe.contains(s("claude-code/"))) { // Claude Desktop looks after its own
+            m_sheet->row(Icon::None, s("Update Claude Code"), s("New models come with new versions"), [this]() {
+                m_sheet->shut();
+                m_claude.stop(); // the next message starts the new one
+                setBusy(false);
+                console({s("update")});
+            });
+        }
     }
 
     // ---- Claude itself
@@ -1369,7 +1374,7 @@ private:
     {
         auto *p = new QProcess(this);
 #ifdef Q_OS_WIN
-        p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
+        quietly(*p);
 #endif
         QObject::connect(p, &QProcess::finished, this, [this, p, tries]() {
             const bool in = QJsonDocument::fromJson(p->readAllStandardOutput()).object().value(s("loggedIn")).toBool();
@@ -1451,6 +1456,7 @@ private:
     {
         const QString kind = o.value(s("subtype")).toString();
         if (kind == s("init")) {
+            m_exact = o.value(s("model")).toString();
             m_plugins.clear();
             const auto plugins = o.value(s("plugins")).toArray();
             for (const QJsonValue &v : plugins) {
@@ -2131,8 +2137,74 @@ public:
 private:
     QTimer m_poll;
     int m_waited{0};
+    QPointer<QMainWindow> m_window;
     QPointer<QDockWidget> m_dock;
     QPointer<Crew> m_crew;
+    QPointer<Beside> m_beside;
+    QPointer<QToolButton> m_button;
+    QPointer<Hint> m_hint;
+
+    // Claude Desktop's own window at the side, or this add-on's chat inside Kdenlive.
+    void fill(QMenu *menu)
+    {
+        menu->clear();
+        if (m_beside->state() == Beside::Together) {
+            QObject::connect(menu->addAction(s("Let Claude's window go")), &QAction::triggered, m_beside, [this]() { m_beside->letGo(); });
+        } else {
+            QObject::connect(menu->addAction(s("Put a Claude chat beside Kdenlive…")), &QAction::triggered, m_beside, [this]() {
+                m_beside->wait();
+                hint();
+            });
+        }
+        const auto open = Desk::windows();
+        if (!open.isEmpty()) {
+            menu->addSection(s("Claude windows"));
+        }
+        for (const Desk::Found &f : open) {
+            QString title = f.title.isEmpty() ? s("Claude") : f.title;
+            QAction *a = menu->addAction(title.replace(QLatin1Char('&'), s("&&")));
+            a->setCheckable(true);
+            a->setChecked(f.id == m_beside->claude());
+            QObject::connect(a, &QAction::triggered, m_beside, [this, f]() { m_beside->take(f.id); });
+        }
+        menu->addSeparator();
+        menu->addAction(m_dock->toggleViewAction());
+    }
+
+    void hint()
+    {
+        delete m_hint;
+        if (m_beside->state() != Beside::Waiting) {
+            return;
+        }
+        m_hint = new Hint(m_window);
+        m_hint->chosen = [this](quintptr w) { m_beside->take(w); };
+        m_hint->refused = [this]() { m_beside->dontWait(); };
+        m_hint->open(m_button);
+    }
+
+    QJsonObject wanted()
+    {
+        if (!Desk::can) {
+            return {};
+        }
+        if (m_beside->state() == Beside::Together) {
+            return {{s("state"), s("there")}, {s("title"), m_beside->title()}};
+        }
+        if (m_beside->declined()) {
+            return {{s("state"), s("declined")}};
+        }
+        if (m_beside->state() == Beside::Alone) {
+            m_beside->wait();
+        }
+        // Claude may be able to open that window by itself, and then nobody has to read this.
+        QTimer::singleShot(8000, m_beside, [this]() {
+            if (!m_hint) {
+                hint();
+            }
+        });
+        return {{s("state"), s("waiting")}, {s("windows"), Desk::windows().size()}};
+    }
 
     void attach()
     {
@@ -2146,6 +2218,7 @@ private:
             return;
         }
         m_poll.stop();
+        m_window = w;
         m_crew = new Crew(w);
         new Hands(m_crew);
         m_dock = new QDockWidget(s("Claude"), w);
@@ -2155,13 +2228,23 @@ private:
         m_dock->setWidget(panel);
         w->addDockWidget(Qt::RightDockWidgetArea, m_dock);
         w->resizeDocks({m_dock}, {380}, Qt::Horizontal);
+        m_beside = new Beside(w);
+        m_beside->changed = [this]() {
+            if (m_beside->state() != Beside::Waiting && m_hint) {
+                m_hint->hide();
+                m_hint->deleteLater();
+            }
+        };
+        m_crew->beside = [this]() { return wanted(); };
+        m_dock->setVisible(m_beside->inside());
         // Claude must stop with Kdenlive, before the widgets are taken apart.
         QObject::connect(qApp, &QCoreApplication::aboutToQuit, m_dock, [this]() { delete m_dock->widget(); });
 
         QAction *show = m_dock->toggleViewAction();
-        show->setText(s("Claude chat"));
-        show->setToolTip(s("Show or hide the Claude chat"));
-        QObject::connect(show, &QAction::triggered, panel, [panel](bool on) {
+        show->setText(Desk::can ? s("Chat inside Kdenlive") : s("Claude chat"));
+        show->setToolTip(s("Show or hide the chat of this add-on"));
+        QObject::connect(show, &QAction::triggered, panel, [this, panel](bool on) {
+            m_beside->inside(on);
             if (on) {
                 panel->focusInput();
             }
@@ -2171,7 +2254,18 @@ private:
             if (b->objectName() == s("mainToolBar")) {
                 auto *t = new QToolButton(b);
                 t->setObjectName(s("claude_chat_toggle"));
-                t->setDefaultAction(show);
+                if (Desk::can) {
+                    auto *menu = new QMenu(t);
+                    menu->setObjectName(s("claude_chat_menu"));
+                    QObject::connect(menu, &QMenu::aboutToShow, m_beside, [this, menu]() { fill(menu); });
+                    t->setText(s("Claude chat"));
+                    t->setToolTip(s("A Claude Desktop chat beside Kdenlive, or the chat inside it"));
+                    t->setMenu(menu);
+                    t->setPopupMode(QToolButton::InstantPopup);
+                    m_button = t;
+                } else {
+                    t->setDefaultAction(show);
+                }
                 t->setToolButtonStyle(Qt::ToolButtonTextOnly);
                 t->setAutoRaise(true);
                 t->setFocusPolicy(Qt::NoFocus);
