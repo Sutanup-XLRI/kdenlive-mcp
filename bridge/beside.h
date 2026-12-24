@@ -187,24 +187,25 @@ public:
         const auto open = Desk::windows();
         for (const Desk::Found &f : open) {
             if (f.id == last && Desk::owner(last) == quint32(m_kept.value(QStringLiteral("program")).toDouble())) {
-                QTimer::singleShot(400, this, [this, last]() { take(last); });
+                m_coming = last;
+                QTimer::singleShot(400, this, [this, last]() { take(last, true); });
                 return;
             }
         }
-        if (m_kept.value(QStringLiteral("full")).toBool()) {
-            m_w->showMaximized(); // it was made narrower only for Claude
-            keep(QStringLiteral("full"), false);
+        if (last) { // Kdenlive was made narrower only for Claude
+            m_w->restoreGeometry(before());
+            keep(QStringLiteral("window"), QString());
         }
     }
 
-    State state() const { return m_claude ? Together : m_waiting ? Waiting : Alone; }
+    State state() const { return m_claude || m_coming ? Together : m_waiting ? Waiting : Alone; }
     bool declined() const { return m_declined; }
     quintptr claude() const { return m_claude; }
 
     // From now on the next window that Claude Desktop opens is the one.
     void wait()
     {
-        if (!Desk::can || m_claude) {
+        if (!Desk::can || m_claude || m_coming) {
             return;
         }
         m_known.clear();
@@ -228,8 +229,10 @@ public:
         tell();
     }
 
-    void take(quintptr claude)
+    // again: the two stood side by side before, so the place Kdenlive has now is not its own.
+    void take(quintptr claude, bool again = false)
     {
+        m_coming = 0;
         if (!Desk::there(claude)) {
             return;
         }
@@ -239,12 +242,15 @@ public:
         m_waiting = false;
         m_claude = claude;
         m_wasAt = Desk::seen(claude);
-        m_before = m_w->saveGeometry();
+        m_before = again ? before() : QByteArray();
+        if (m_before.isEmpty()) {
+            m_before = m_w->saveGeometry();
+        }
         m_down = m_gap = m_big = m_together = false;
         m_least = int(260 * Desk::scale(own()));
         keep(QStringLiteral("window"), QString::number(claude));
         keep(QStringLiteral("program"), double(Desk::owner(claude)));
-        keep(QStringLiteral("full"), m_w->isMaximized());
+        keep(QStringLiteral("before"), QString::fromLatin1(m_before.toBase64()));
         if (m_w->isMinimized() || m_w->isMaximized() || m_w->isFullScreen()) {
             m_w->showNormal();
         }
@@ -270,7 +276,6 @@ public:
             m_w->restoreGeometry(m_before);
         }
         keep(QStringLiteral("window"), QString());
-        keep(QStringLiteral("full"), false);
         tell();
     }
 
@@ -282,7 +287,7 @@ public:
     {
         const auto open = Desk::windows();
         for (const Desk::Found &f : open) {
-            if (f.id == m_claude) {
+            if (f.id == (m_claude ? m_claude : m_coming)) {
                 return f.title;
             }
         }
@@ -300,6 +305,7 @@ private:
     QElapsedTimer m_since;
 
     quintptr m_claude{0};
+    quintptr m_coming{0}; // the one from last time, until Kdenlive's window is ready for it
     QByteArray m_before; // where Kdenlive was
     QRect m_wasAt;       // where Claude's window was
     QRect m_kdenliveAt;
@@ -316,6 +322,7 @@ private:
 
     static QString file() { return homeFolder() + QStringLiteral("/beside.json"); }
     quintptr own() const { return quintptr(m_w->winId()); }
+    QByteArray before() const { return QByteArray::fromBase64(m_kept.value(QStringLiteral("before")).toString().toLatin1()); }
 
     void tell()
     {
