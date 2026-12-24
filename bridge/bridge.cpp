@@ -81,8 +81,8 @@
 #include <utility>
 #include <vector>
 
-static const char *BRIDGE_VERSION = "1.0.0";
-static const int PROTOCOL = 1;
+static const char *BRIDGE_VERSION = "1.2.0";
+static const int PROTOCOL = 2;
 // A client that goes quiet in the middle of an edit gets it rolled back.
 static const int TRANSACTION_IDLE_MS = 3000;
 

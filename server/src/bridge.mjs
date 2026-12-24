@@ -6,7 +6,7 @@ import path from 'node:path';
 
 export const HOME = path.join(os.homedir(), '.kdenlive-claude');
 const INSTANCES = path.join(HOME, 'instances');
-const PROTOCOL = 1;
+const PROTOCOL = 2;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class KdenliveError extends Error {
@@ -207,7 +207,7 @@ export async function connect() {
   if (!c) throw new KdenliveError('not_connected', 'Kdenlive is not open with Claude switched on. Use kdenlive {do:"open"} to start it.');
   if (c.info.protocol !== PROTOCOL) {
     c.close();
-    throw new KdenliveError('old_bridge', 'The Claude extension was updated while Kdenlive was open. Save the project and restart Kdenlive.');
+    throw new KdenliveError('old_bridge', 'The Claude extension was updated while Kdenlive was open. Ask the user to save the project and close Kdenlive; then kdenlive {do:"open"} opens it again.');
   }
   current = c.info.pid;
   return c;
