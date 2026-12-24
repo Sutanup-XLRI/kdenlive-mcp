@@ -4,6 +4,7 @@
 import { KdenliveError } from './bridge.mjs';
 import { projectName } from './project.mjs';
 
+const LONG = 120000; // hundreds of cuts in one step take Kdenlive 20 seconds and more
 const known = new Map(); // project and place in its history → { name, group }
 const key = (c, i) => `${c.info.pid} ${projectName(c)} ${i}`;
 
@@ -44,7 +45,7 @@ export async function undo(c, { steps = 1, any }, again = false) {
       group = mine?.group;
       done.push(name);
     } else if (/^Claude\b/.test(name)) done[done.length - 1] = name;
-    await c.request(again ? 'redo' : 'undo');
+    await c.request(again ? 'redo' : 'undo', {}, LONG);
   }
   return done.length ? `${again ? 'Redid' : 'Undid'}: ${done.join(', ')}` : `There is nothing to ${again ? 'redo' : 'undo'}.`;
 }
@@ -54,7 +55,7 @@ export async function withdraw(c, group) {
   for (;;) {
     const u = await c.request('undo_state');
     if (u.next_undo === null || whose(c, u.index - 1, u.next_undo)?.group !== group) break;
-    await c.request('undo');
+    await c.request('undo', {}, LONG);
     known.delete(key(c, u.index - 1));
   }
   const prefix = key(c, '');
