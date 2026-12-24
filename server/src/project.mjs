@@ -222,18 +222,34 @@ async function backup(c) {
   return file;
 }
 
-// The folder the project is saved in, if Kdenlive's list of recent files gives it away.
-export function projectFolder(c) {
-  const name = projectName(c);
+// Kdenlive's own settings file, as text. Two places, because it is another one on Windows.
+function* settings() {
   for (const rc of [process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'kdenliverc'), process.env.HOME && path.join(process.env.HOME, '.config', 'kdenliverc')]) {
     try {
-      const section = fs.readFileSync(rc, 'utf8').split(/^\[Recent Files\]\s*$/m)[1]?.split(/^\[/m)[0] || '';
-      const files = [...section.matchAll(/^File(\d+)(?:\[\$e\])?=(.+)$/gm)].sort((a, b) => b[1] - a[1]).map((m) => m[2].trim().replace(/^file:\/+(?=[A-Za-z]:)/, '').replace(/\$HOME/g, process.env.USERPROFILE || process.env.HOME || ''));
-      const hit = files.find((f) => path.basename(f.replace(/\\/g, '/')) === name && fs.existsSync(f));
-      if (hit) return path.dirname(hit);
+      yield fs.readFileSync(rc, 'utf8');
     } catch {
       /* no such file */
     }
+  }
+}
+
+/** The format Kdenlive gives new projects, by its own name, if the user has chosen one. */
+export function usualFormat() {
+  for (const rc of settings()) {
+    const name = rc.match(/^default_profile=(.+)$/m)?.[1].trim();
+    if (name) return path.basename(name.replace(/\\/g, '/')).replace(/_/g, ' ');
+  }
+  return '';
+}
+
+// The folder the project is saved in, if Kdenlive's list of recent files gives it away.
+export function projectFolder(c) {
+  const name = projectName(c);
+  for (const rc of settings()) {
+    const section = rc.split(/^\[Recent Files\]\s*$/m)[1]?.split(/^\[/m)[0] || '';
+    const files = [...section.matchAll(/^File(\d+)(?:\[\$e\])?=(.+)$/gm)].sort((a, b) => b[1] - a[1]).map((m) => m[2].trim().replace(/^file:\/+(?=[A-Za-z]:)/, '').replace(/\$HOME/g, process.env.USERPROFILE || process.env.HOME || ''));
+    const hit = files.find((f) => path.basename(f.replace(/\\/g, '/')) === name && fs.existsSync(f));
+    if (hit) return path.dirname(hit);
   }
   return null;
 }

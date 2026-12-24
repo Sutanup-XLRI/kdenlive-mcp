@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOME, KdenliveError, OWN, connect, instances } from './bridge.mjs';
 import { callingChat } from './chat.mjs';
+import { describeFormat, formatName, inFormat } from './format.mjs';
+import { drop, projectInfo, projectName, snapshot } from './project.mjs';
 import { panelArgs } from './prompts.mjs';
 import { fetchNode, findNode, own as ownNode } from './runtime.mjs';
 
@@ -26,17 +28,22 @@ export function run(file, args, { timeout = 60000, input } = {}) {
   });
 }
 
-// true, false, or null when the system does not say.
-async function isRunning() {
+// The Kdenlives on this computer: [{pid, age: seconds, window: has it one?}]. null is "the system does not say".
+async function running() {
   try {
-    if (WIN) {
-      const { stdout } = await run('tasklist.exe', ['/FI', 'IMAGENAME eq kdenlive.exe', '/NH', '/FO', 'CSV'], { timeout: 8000 });
-      return /kdenlive\.exe/i.test(stdout);
+    if (!WIN) {
+      const { stdout } = await run('ps', ['-C', 'kdenlive', '-o', 'pid=,etimes=,stat='], { timeout: 4000 });
+      return stdout.trim().split('\n').map((l) => l.trim().split(/\s+/)).filter((p) => !/^Z/.test(p[2])).map((p) => ({ pid: +p[0], age: +p[1], window: null }));
     }
-    await run('pgrep', ['-x', 'kdenlive'], { timeout: 4000 });
-    return true;
-  } catch (e) {
-    return !WIN && e.code === 1 ? false : null;
+    const script = "Get-Process kdenlive | ForEach-Object { '' + $_.Id + ' ' + [int]((Get-Date) - $_.StartTime).TotalSeconds + ' ' + $_.MainWindowHandle }";
+    const more = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 15000 }).then((r) => r.stdout, () => '');
+    const list = await run('tasklist.exe', ['/FI', 'IMAGENAME eq kdenlive.exe', '/NH', '/FO', 'CSV'], { timeout: 8000 }).then((r) => r.stdout.replace(/\0/g, ''), () => null);
+    const listed = list && [...list.matchAll(/"kdenlive\.exe","(\d+)"/gi)].map((m) => +m[1]);
+    if (listed && !listed.length) return [];
+    const known = new Map([...(await more).matchAll(/^(\d+) (\d+) (\d+)/gm)].map((m) => [+m[1], { pid: +m[1], age: +m[2], window: m[3] !== '0' }]));
+    return listed ? listed.map((pid) => known.get(pid) || { pid, age: null, window: null }) : [...known.values()];
+  } catch {
+    return []; // ps finds none, or there is no such program
   }
 }
 
@@ -191,9 +198,13 @@ export async function prepare() {
   await setPanel();
 }
 
-function writeLauncher(exe, plugins) {
-  const cmd = path.join(HOME, 'Kdenlive with Claude.cmd');
-  const text = ['@echo off', 'chcp 65001 >nul', `set "QT_PLUGIN_PATH=${plugins}"`, `set "QT_QPA_GENERIC_PLUGINS=${PLUGINS}"`, 'echo started> "%~dp0started.txt"', `cd /d "${path.dirname(exe)}"`, `start "" "${exe}" %*`, ''].join('\r\n');
+const started = path.join(HOME, 'started.txt'); // written whenever Kdenlive is started with the add-on
+
+// Starts Kdenlive with the add-on. The user's shortcut leads to the first one; the other one opens a project.
+function writeLauncher(exe, plugins, project) {
+  const cmd = path.join(HOME, project ? 'Open a project.cmd' : 'Kdenlive with Claude.cmd');
+  const s = (x) => x.replace(/%/g, '%%');
+  const text = ['@echo off', 'chcp 65001 >nul', `set "QT_PLUGIN_PATH=${s(plugins)}"`, `set "QT_QPA_GENERIC_PLUGINS=${PLUGINS}"`, 'echo started> "%~dp0started.txt"', `cd /d "${s(path.dirname(exe))}"`, `start "" "${s(exe)}" ${project ? `"${s(project)}"` : '%*'}`, ''].join('\r\n');
   put(cmd, text);
   return cmd;
 }
@@ -224,79 +235,167 @@ function cleanEnv(extra) {
   return env;
 }
 
-export async function open(project, said) {
-  if (project && !exists(project)) throw new KdenliveError('no_file', `There is no project at ${project}.`);
+const secondsSince = (file) => (exists(file) ? (Date.now() - fs.statSync(file).mtimeMs) / 1000 : Infinity);
+
+/** Start Kdenlive with the add-on. Answers what the user should hear about it. */
+async function start(project, chat) {
+  const notes = [];
+  const exe = await findKdenlive();
+  const plugins = installPlugins();
+  fs.mkdirSync(HOME, { recursive: true });
+  await setPanel(chat);
+  fs.writeFileSync(path.join(HOME, 'kdenlive.json'), JSON.stringify({ exe }));
+  fs.rmSync(started, { force: true });
+  const direct = () => {
+    fs.writeFileSync(started, 'started');
+    spawn(exe, project ? [project] : [], { detached: true, stdio: 'ignore', cwd: path.dirname(exe), env: cleanEnv({ QT_PLUGIN_PATH: plugins, QT_QPA_GENERIC_PLUGINS: PLUGINS }) }).unref();
+  };
+  if (!WIN) {
+    direct();
+    return { notes };
+  }
+  const cmd = writeLauncher(exe, plugins);
+  const mark = path.join(HOME, 'shortcut.txt');
+  if (!exists(mark)) {
+    try {
+      fs.writeFileSync(mark, await makeShortcut(cmd, exe));
+      notes.push('Put a "Kdenlive + Claude" shortcut on the desktop.');
+    } catch {
+      notes.push(`Could not create a desktop shortcut; "${cmd}" starts Kdenlive with Claude.`);
+    }
+  }
+  // Through Explorer, so Kdenlive runs as the user's own program and not inside Claude's app sandbox.
+  spawn('explorer.exe', [project ? writeLauncher(exe, plugins, project) : cmd], { detached: true, stdio: 'ignore' }).unref();
+  return { notes, direct };
+}
+
+/**
+ * Wait until the Kdenlive that is starting has a project, asks something, or stands at its welcome screen.
+ * What the user has already decided is answered there: a project to open, or the format of a new one.
+ */
+async function arrive(c, { from, project, fresh, direct, notes }) {
+  let said = false; // a choice was made at the welcome screen
+  for (; Date.now() - from < 55000; await sleep(300)) {
+    if (!c) {
+      c = instances().length ? await connect().catch(() => null) : null;
+      // Only if Explorer never ran the launcher: a slow computer must not end up with two Kdenlives.
+      if (!c && direct && Date.now() - from > 12000 && !exists(started) && !(await running()).length) {
+        direct();
+        direct = null;
+      }
+      if (!c) continue;
+    } else {
+      try {
+        c.info = await c.send('ping', {}, 10000);
+      } catch (e) {
+        if (e.code !== 'gone') continue; // building its main window
+        throw new KdenliveError('gone', 'Kdenlive was closed again before a project was open. Ask the user what they saw.');
+      }
+    }
+    const at = c.info.start;
+    if (c.info.ready || c.info.dialog) return c;
+    if (!at?.waiting || said) continue;
+    if (at.welcome && !project && !fresh) return c;
+    if (at.crashed) notes.push('Kdenlive says that it was not closed properly last time. Nothing needs to be done about that. (Its Reset button would put all of the user\'s Kdenlive settings back; do not suggest it.)');
+    const format = at.welcome && fresh ? await formatName(c, fresh) : null;
+    said = await c.send('choose', at.welcome ? { file: project || '', format: format || '' } : {}).catch(() => false);
+    if (said && format) fresh.made = true;
+  }
+  c?.close();
+  throw new KdenliveError('slow_start', 'Kdenlive is still starting. The first start after switching the computer on can take more than a minute. Call this again: it goes on waiting for the same window.');
+}
+
+const bare = (name) => name.replace(/\\/g, '/').split('/').pop().replace(/\.kdenlive$/i, '').toLowerCase();
+const manage = (c, name, ...args) => c.request('call', { object: 'projectmanager', name, args }, 60000);
+
+// Another project in the window that is open. For a quarter of a second after it has opened one,
+// Kdenlive crashes when it is given the next.
+async function change(c, name, ...args) {
+  await sleep(500);
+  c.info = await c.send('ping', {}, 25000);
+  await manage(c, name, ...args);
+  c.info = await c.send('ping', {}, 25000);
+}
+
+// A new project in the window that is open. A format that is not in Kdenlive's list it only takes from a file.
+async function begin(c, { file, ...want }) {
+  const name = await formatName(c, want);
+  if (!name && !file) throw new KdenliveError('refused', `Kdenlive has no ready format of ${describeFormat(want)}. Give path too, the file for the new project; then it can be made.`);
+  await (name ? change(c, 'newFile(QString,bool)', name, false) : change(c, 'newFile(bool)', false));
+  if (name) return;
+  const copy = await snapshot(c);
+  fs.writeFileSync(file, inFormat(fs.readFileSync(copy, 'utf8'), want));
+  drop(copy);
+  await change(c, 'openFile', file).catch(async (e) => {
+    const d = e.code === 'dialog_open' && (await c.send('dialog'));
+    if (d?.buttons?.length !== 1) throw e;
+    await c.send('dialog_click', { button: d.buttons[0] }); // no question: it finds film rates such as 23.976 unusual
+    await arrive(c, { from: Date.now() });
+  });
+}
+
+/** Open Kdenlive, a project in it, or a new project: fresh = {w, h, num, den, file: where to save it}. */
+export async function open({ project, fresh, said }) {
+  if (project) {
+    project = path.resolve(project);
+    if (!exists(project)) throw new KdenliveError('no_file', `There is no project at ${project}. For a new one use kdenlive {do:"new", format, path}.`);
+  }
+  if (fresh?.file) {
+    fresh.file = path.resolve(/\.kdenlive$/i.test(fresh.file) ? fresh.file : `${fresh.file}.kdenlive`);
+    if (exists(fresh.file)) throw new KdenliveError('refused', `${fresh.file} already exists. Open it, or choose another name.`);
+    fs.mkdirSync(path.dirname(fresh.file), { recursive: true });
+  }
   const asked = Date.now();
   const chat = () => {
     const found = OWN ? null : callingChat(asked);
     return { ...found, brief: said || '' }; // Claude's own words, for a chat that is not kept here
   };
   let c = await connect().catch((e) => {
-    if (e.code === 'not_connected') return null;
+    if (e.code === 'not_connected' || e.code === 'gone') return null; // gone: being closed right now
     throw e;
   });
   const notes = [];
-  if (!c) {
-    if (await isRunning()) {
-      throw new KdenliveError('without_bridge', 'Kdenlive is already open, but it was started the ordinary way, without the Claude button. Ask the user to save and close it, then call this again. (Opening it from the "Kdenlive + Claude" desktop shortcut avoids this.)');
-    }
-    const exe = await findKdenlive();
-    const plugins = installPlugins();
-    fs.mkdirSync(HOME, { recursive: true });
-    await setPanel(chat());
-    fs.writeFileSync(path.join(HOME, 'kdenlive.json'), JSON.stringify({ exe }));
-    const started = path.join(HOME, 'started.txt'); // written by the launcher
-    const env = { QT_PLUGIN_PATH: plugins, QT_QPA_GENERIC_PLUGINS: PLUGINS };
-    const direct = () => spawn(exe, [], { detached: true, stdio: 'ignore', cwd: path.dirname(exe), env: cleanEnv(env) }).unref();
-    if (WIN) {
-      fs.rmSync(started, { force: true });
-      const cmd = writeLauncher(exe, plugins);
-      const mark = path.join(HOME, 'shortcut.txt');
-      if (!exists(mark)) {
-        try {
-          fs.writeFileSync(mark, await makeShortcut(cmd, exe));
-          notes.push('Put a "Kdenlive + Claude" shortcut on the desktop.');
-        } catch {
-          notes.push(`Could not create a desktop shortcut; "${cmd}" starts Kdenlive with Claude.`);
+  const wasOpen = !!c?.info.ready;
+  if (!wasOpen) {
+    let direct;
+    if (!c) {
+      const others = await running();
+      // One that was started with the add-on a moment ago answers as soon as it can.
+      const coming = secondsSince(started) < 90 && others.some((p) => p.age === null || p.age < 90);
+      if (!coming) {
+        if (others.some((p) => p.window !== false)) {
+          throw new KdenliveError('without_bridge', 'Kdenlive is already open, but it was started the ordinary way, without the Claude button. Ask the user to save and close it, then call this again. (Opening it from the "Kdenlive + Claude" desktop shortcut avoids this.)');
         }
-      }
-      // Through Explorer, so Kdenlive runs as the user's own program and not inside Claude's app sandbox.
-      spawn('explorer.exe', [cmd], { detached: true, stdio: 'ignore' }).unref();
-    } else {
-      direct();
-    }
-    const from = Date.now();
-    let retried = false;
-    while (!c && Date.now() - from < 55000) {
-      await sleep(500);
-      c = instances().length ? await connect().catch(() => null) : null;
-      // Only if Explorer never ran the launcher: a slow computer must not end up with two Kdenlives.
-      if (!c && WIN && !retried && Date.now() - from > 12000 && !exists(started) && (await isRunning()) === false) {
-        retried = true;
-        direct();
+        if (others.length) notes.push('An older Kdenlive without any window is still running. It has nothing open; the user can end it in the Task Manager.');
+        const begun = await start(project, chat());
+        direct = begun.direct;
+        notes.push(...begun.notes);
       }
     }
-    if (!c) throw new KdenliveError('slow_start', 'Kdenlive was started but has not finished opening. It may be waiting for the user: at its welcome screen, or, if it was not closed properly last time, at the question "Kdenlive crashed on last start", where "Start Normally" is right. Tell the user, then try again.');
+    c = await arrive(c, { from: Date.now(), project, fresh, direct, notes });
   }
   try {
     // By now the chat that asked has been written down, if it was not before.
     if (!OWN) await setPanel(chat());
-    for (let i = 0; i < 40 && !c.info.ready && !c.info.dialog; i++) {
-      await sleep(500);
-      c.info = await c.send('ping', {}, 25000);
+    const other = project && bare(projectName(c)) !== bare(project);
+    if (c.info.ready && !c.info.dialog && (project ? wasOpen || other : fresh && !fresh.made)) {
+      if (c.info.modified && (other || fresh)) throw new KdenliveError('unsaved', 'The project that is open now has unsaved changes. Ask the user whether to save it first (kdenlive {do:"save"}).');
+      await (project ? change(c, 'openFile', project) : begin(c, fresh)); // Kdenlive sees by itself if that file is open already
     }
-    if (project) {
-      if (c.info.modified) throw new KdenliveError('unsaved', 'The project that is open now has unsaved changes. Ask the user whether to save it first (kdenlive {do:"save"}).');
-      await c.request('call', { object: 'projectmanager', name: 'openFile', args: [project] }, 60000);
+    if (c.info.ready && fresh) {
+      if (fresh.file && !exists(fresh.file) && !(await manage(c, 'saveFileAs(QString,bool,bool)', fresh.file, false, false))) notes.push(`Kdenlive could not save it as ${fresh.file}.`);
       c.info = await c.send('ping', {}, 25000);
+      const { W, H, fps } = await projectInfo(c);
+      if (W !== fresh.w || H !== fresh.h || Math.abs(fps - fresh.num / fresh.den) > 0.01) notes.push(`Careful: Kdenlive made it ${describeFormat({ w: W, h: H, num: fps })} instead of ${describeFormat(fresh)}.`);
     }
     if (fetching) {
       await Promise.race([fetching, sleep(30000)]);
-      if (noNode) notes.push(`The chat beside Kdenlive needs Node.js, and it could not be downloaded (${noNode}). Ask the user to install it from https://nodejs.org; after that the chat works without another step. Until then you can work in Kdenlive from here.`);
+      if (noNode) notes.push(`The chat inside Kdenlive needs Node.js, and it could not be downloaded (${noNode}). Everything else works without it.`);
     }
-    return { info: c.info, notes };
-  } finally {
+    return { c, notes };
+  } catch (e) {
     c.close();
+    throw e;
   }
 }
 

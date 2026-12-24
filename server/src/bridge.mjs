@@ -123,13 +123,33 @@ export class Connection {
     return new KdenliveError('timeout', 'Kdenlive did not answer in time. It may be busy loading or rendering; try again in a moment.');
   }
 
+  // What opens a dialog in Kdenlive only answers once that is closed. Do not wait for it: say what it asks.
+  async #orDialog(answer) {
+    let over = false;
+    const dialog = (async () => {
+      for (;;) {
+        await sleep(800);
+        if (over) return null;
+        const p = await this.send('ping', {}, 60000).catch(() => null);
+        if (!p) return answer;
+        if (p.dialog && !over) throw new KdenliveError('dialog_open', dialogText(p.dialog));
+      }
+    })();
+    try {
+      return await Promise.race([answer, dialog]);
+    } finally {
+      over = true;
+      answer.catch(() => {});
+    }
+  }
+
   // Wait out short interruptions: the user dragging, another agent's edit, start-up, and clips that
   // Kdenlive is still reading in, which can take longer.
   async request(method, params = {}, ms = 15000, patience = 6000) {
     const began = Date.now();
     for (;;) {
       try {
-        return await this.send(method, params, ms);
+        return await this.#orDialog(this.send(method, params, ms));
       } catch (e) {
         const most = { user_busy: patience, busy: patience, not_ready: patience, loading: Math.max(patience, 30000) }[e.code] ?? 0;
         if (Date.now() - began >= most) throw e;
@@ -161,6 +181,13 @@ export function dialogText(d) {
   );
 }
 
+/** What Kdenlive shows before a project is open, for Claude. */
+export function startText({ start: at }) {
+  if (!at.waiting) return 'Kdenlive is still starting. Try again in a few seconds.';
+  if (!at.welcome) return `Kdenlive is waiting at a notice: ${at.crashed ? 'it was not closed properly last time' : 'it was updated'}. kdenlive {do:"open"} goes on from there.`;
+  return `Kdenlive shows its welcome screen${at.crashed ? ' (with a line that it was not closed properly last time, which can be ignored)' : ''}. No project is open yet. Ask the user which one they want: they can click it there, or you open it with kdenlive {do:"open", path} or start one with kdenlive {do:"new", format}.${at.recent.length ? ` Listed there: ${at.recent.slice(0, 8).join(' | ')}` : ''}`;
+}
+
 // With several Kdenlive windows open, stay with the one used so far while it is there and switched on.
 // The chat beside a Kdenlive belongs to that window and never reaches for another.
 export const OWN = Number(process.env.KDENLIVE_PANEL) || 0;
@@ -172,9 +199,9 @@ export async function connect() {
     if (!c) continue;
     found.push(c);
     c.info = await c.send('ping', {}, 25000); // a large project can take this long to open
-    if (c.info.enabled) break;
+    if (c.info.enabled && !c.info.start) break;
   }
-  const c = found.find((x) => x.info.enabled) || found[0];
+  const c = found.find((x) => x.info.enabled && !x.info.start) || found.find((x) => x.info.enabled) || found[0];
   for (const x of found) if (x !== c) x.close();
   if (!c) throw new KdenliveError('not_connected', 'Kdenlive is not open with Claude switched on. Use kdenlive {do:"open"} to start it.');
   if (c.info.protocol !== PROTOCOL) {

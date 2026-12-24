@@ -6,17 +6,19 @@ import path from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { KdenliveError, OWN, connect, dialogText } from './bridge.mjs';
+import { KdenliveError, OWN, connect, dialogText, startText } from './bridge.mjs';
 import { findEffects } from './catalog.mjs';
 import * as crew from './crew.mjs';
 import { edit } from './edit.mjs';
+import { describeFormat, parseFormat } from './format.mjs';
 import { finish, graphic } from './graphic.mjs';
 import { claim, undo } from './history.mjs';
 import { open, prepare, sweepScratch } from './launch.mjs';
 import { listen } from './listen.mjs';
 import { background, frames, render, renderStatus } from './look.mjs';
+import { beside } from './beside.mjs';
 import * as panel from './panel.mjs';
-import { backupOnce, describeBin, describeProject, projectInfo, projectName, resolveHere } from './project.mjs';
+import { backupOnce, describeBin, describeProject, projectInfo, projectName, readProject, resolveHere, usualFormat } from './project.mjs';
 import { INSTRUCTIONS } from './prompts.mjs';
 import { complete, letGo, roomFor } from './room.mjs';
 import { currentTime, forget, heard, news, stand } from './shifts.mjs';
@@ -104,7 +106,8 @@ Only if no style fits, write html (HTML/CSS/SVG/canvas): the body is the full vi
     name: 'kdenlive',
     title: 'Kdenlive project and window',
     description: `status – connection, project, undo history
-open {[path], brief: 1-3 sentences on what the user is making and wants} – start Kdenlive with the Claude panel beside it, and open a project
+open {[path]} – start Kdenlive, or open a project in it
+new {format: "1920x1080 60" | "vertical 1080x1920 30" | "4k 25" …, [path: file to save it as]} – a new project. Take the format from the footage or ask the user
 save {[path]}   goto {at}
 undo {[steps=1], [any]} – takes back Claude's latest calls, one per step; any:true also takes back the user's own
 redo {[steps]}
@@ -115,8 +118,8 @@ dialog {[button], [set:{field:value}]} – read or answer a dialog Kdenlive is s
     inputSchema: {
       type: 'object',
       properties: {
-        do: { type: 'string', enum: ['status', 'open', 'save', 'goto', 'undo', 'redo', 'find', 'import', 'render', 'render_status', 'dialog'] },
-        path: { type: 'string' }, brief: { type: 'string' }, files: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, at: time, from: time, to: time,
+        do: { type: 'string', enum: ['status', 'open', 'new', 'save', 'goto', 'undo', 'redo', 'find', 'import', 'render', 'render_status', 'dialog'] },
+        path: { type: 'string' }, format: { type: 'string' }, files: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, at: time, from: time, to: time,
         height: { type: 'integer' }, steps: { type: 'integer' }, any: { type: 'boolean' }, button: { type: 'string' }, set: { type: 'object' },
       },
       required: ['do'],
@@ -151,6 +154,7 @@ async function withKdenlive(f, { changes = false } = {}) {
   try {
     await crew.join(c.inst);
     if (!c.info.enabled) refuse('The user has switched Claude off in Kdenlive (the Claude button in the toolbar). Ask them to switch it on.');
+    if (c.info.start) refuse(startText(c.info));
     if (seen !== place(c)) forget(); // nothing known about another timeline helps here
     if (changes && seen && seen !== place(c)) refuse(`Another project or sequence is in front now: ${projectName(c)}. Nothing was changed. Read it with timeline, and check with the user if this is not what they meant.`);
     seen ??= place(c);
@@ -260,21 +264,39 @@ async function graphicTool(a, me) {
   return andCopy(await job);
 }
 
-async function kdenliveTool(a, me) {
-  if (a.do === 'open') {
-    const { info, notes } = await open(a.path, a.brief);
-    seen = null;
-    return [
-      `Kdenlive ${info.kdenlive} is open with Claude ${info.enabled ? 'on' : 'off'}: ${info.window}`,
-      ...notes,
-      info.dialog ? dialogText(info.dialog) : '',
-      OWN ? '' : 'This chat goes on in the Claude panel at the right side of Kdenlive: Claude knows it there, sees the timeline with every message, and has helpers. Tell the user that in one sentence. Then do what else they asked for, if anything.',
-    ].filter(Boolean).join('\n');
+async function openTool(a) {
+  if (a.do === 'new' && !a.format) {
+    const usual = usualFormat();
+    refuse(`Which format? Ask the user, or take it from their footage.${usual ? ` Their usual one in Kdenlive is ${usual}; do not take it without asking.` : ''} Then: kdenlive {do:"new", format:"1920x1080 60", path}.`);
   }
+  const fresh = a.do === 'new' ? { ...parseFormat(a.format), file: a.path } : undefined;
+  const { c, notes } = await open({ project: fresh ? undefined : a.path, fresh, said: '' });
+  try {
+    seen = null;
+    const { info } = c;
+    if (info.start) return [startText(info), ...notes].join('\n');
+    if (info.dialog) return [`Kdenlive ${info.kdenlive} is open.`, dialogText(info.dialog), ...notes].join('\n');
+    const { W, H, fps, bin } = await readProject(c);
+    const form = describeFormat({ w: W, h: H, num: fps });
+    const empty = !bin.some((b) => b.kind !== 'sequence');
+    return [
+      `Kdenlive ${info.kdenlive} is open with ${fresh ? 'a new project' : empty ? 'an empty project' : 'the project'} ${projectName(c)}: ${form}. Claude is ${info.enabled ? 'on' : 'off (the user can switch it on with the Claude button)'}.`,
+      empty && !fresh ? 'If the film needs another format, start one with kdenlive {do:"new", format} before the first clip goes in.' : '',
+      ...notes,
+      OWN ? '' : await beside(c),
+    ].filter(Boolean).join('\n');
+  } finally {
+    c.close();
+  }
+}
+
+async function kdenliveTool(a, me) {
+  if (a.do === 'open' || a.do === 'new') return openTool(a);
   if (a.do === 'render_status') return renderStatus();
   if (a.do === 'status') {
     const c = await connect();
     try {
+      if (c.info.start) return startText(c.info);
       const u = c.info.ready ? await c.request('undo_state').catch(() => null) : null;
       return [
         `Kdenlive ${c.info.kdenlive}, ${c.info.window}${c.info.modified ? ', unsaved changes' : ''}. Claude is ${c.info.enabled ? 'on' : 'off (the user can switch it on with the Claude button)'}.`,

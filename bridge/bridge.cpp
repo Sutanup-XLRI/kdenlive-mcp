@@ -15,6 +15,7 @@
 // It uses public Qt API only, so one binary serves several Kdenlive releases.
 
 #include "loading.h"
+#include "start.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemModel>
@@ -52,6 +53,7 @@
 #include <QPainterPath>
 #include <QPoint>
 #include <QPointer>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QQmlContext>
 #include <QQmlEngine>
@@ -60,6 +62,7 @@
 #include <QQuickWidget>
 #include <QRadioButton>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QTimer>
 #include <QToolBar>
@@ -313,10 +316,10 @@ static QList<QObject *> descendants(QObject *root, const char *className)
     return found;
 }
 
-static QQuickWidget *activeTimelineWidget()
+static QQuickWidget *findTimelineWidget()
 {
-    const auto list = descendants(requireMainWindow(), "TimelineWidget");
     QQuickWidget *fallback = nullptr;
+    const auto list = descendants(requireMainWindow(), "TimelineWidget");
     for (QObject *o : list) {
         auto *w = qobject_cast<QQuickWidget *>(o);
         if (!w || !w->rootObject()) {
@@ -329,10 +332,16 @@ static QQuickWidget *activeTimelineWidget()
             fallback = w;
         }
     }
-    if (!fallback) {
+    return fallback;
+}
+
+static QQuickWidget *activeTimelineWidget()
+{
+    QQuickWidget *w = findTimelineWidget();
+    if (!w) {
         fail(QStringLiteral("no_timeline"), QStringLiteral("No timeline is open in Kdenlive."));
     }
-    return fallback;
+    return w;
 }
 
 static QVariant qmlValue(QQuickWidget *w, const QString &expression)
@@ -661,10 +670,16 @@ static QJsonObject describeDialog(QWidget *w)
     return o;
 }
 
+/// Kdenlive's window with a progress bar, as while it opens a project. It asks nothing, but nothing else may happen meanwhile.
+static bool atWork()
+{
+    return qobject_cast<QProgressDialog *>(QApplication::activeModalWidget());
+}
+
 static QJsonValue openDialog()
 {
     QWidget *w = QApplication::activeModalWidget();
-    if (!w || isA(w, "MainWindow")) {
+    if (!w || isA(w, "MainWindow") || atWork()) {
         return QJsonValue::Null;
     }
     return describeDialog(w);
@@ -891,9 +906,21 @@ class Bridge : public QObject
 public:
     Bridge()
     {
-        m_poll.setInterval(300);
-        QObject::connect(&m_poll, &QTimer::timeout, this, [this]() { attach(); });
+        // The first time as soon as Kdenlive handles events: that is at its welcome screen.
+        m_poll.setInterval(0);
+        QObject::connect(&m_poll, &QTimer::timeout, this, [this]() {
+            m_poll.setInterval(300);
+            if (!m_named) {
+                listen();
+            }
+            watchStart();
+            attach();
+        });
         m_poll.start();
+        // After its welcome screen is closed, 25.12 goes on building its main window and wants to end one
+        // second later. That comes to nothing if it takes longer to build.
+        m_leave.setInterval(400);
+        QObject::connect(&m_leave, &QTimer::timeout, this, []() { QCoreApplication::exit(1); });
     }
 
     ~Bridge() override { removeAnnouncement(); }
@@ -906,6 +933,8 @@ private:
     };
 
     QTimer m_poll;
+    QTimer m_leave;
+    QPointer<QWindow> m_start; // the welcome screen, once it is being watched
     QLocalServer m_server;
     QPointer<QToolButton> m_button;
     QPointer<TagOverlay> m_overlay;
@@ -915,8 +944,49 @@ private:
     int m_depth{0};
     int m_clients{0};
     bool m_enabled{true};
+    bool m_named{false};    // it has tried to open its pipe
+    bool m_attached{false}; // the main window is there
     bool m_inside{false}; // running a request that belongs to the open transaction
     QTimer m_idle;
+
+    // From the first moment on, so that whoever started Kdenlive learns what it is waiting for.
+    void listen()
+    {
+        m_named = true;
+        const QString name = QStringLiteral("kdenlive-claude-%1").arg(QCoreApplication::applicationPid());
+        QLocalServer::removeServer(name);
+        m_server.setSocketOptions(QLocalServer::UserAccessOption);
+        if (!m_server.listen(name)) {
+            qWarning("Claude bridge: cannot listen: %s", qPrintable(m_server.errorString()));
+            return;
+        }
+        QObject::connect(&m_server, &QLocalServer::newConnection, this, [this]() { accept(); });
+        QObject::connect(qApp, &QCoreApplication::aboutToQuit, this, [this]() { removeAnnouncement(); });
+        announce();
+    }
+
+    void watchStart()
+    {
+        QWindow *w = m_start ? nullptr : start::screen();
+        if (!w) {
+            return;
+        }
+        m_start = w;
+        if (start::offers(w, "closeApp()")) {
+            QObject::connect(w, SIGNAL(closeApp()), &m_leave, SLOT(start()));
+        }
+        // Up to 26.04 Kdenlive only learns of the X inside that window. Closed any other way (Alt+F4, the
+        // taskbar), it is gone and Kdenlive waits for a choice for ever, with no window at all.
+        QObject::connect(w, &QWindow::visibleChanged, this, [this](bool there) {
+            if (!there) {
+                QTimer::singleShot(300, this, [this]() {
+                    if (QThread::currentThread()->loopLevel() > 0 && !mainWindow() && !start::screen()) {
+                        start::close(m_start);
+                    }
+                });
+            }
+        });
+    }
 
     void attach()
     {
@@ -925,18 +995,8 @@ private:
             return;
         }
         m_poll.stop();
+        m_attached = true;
         addButton(w);
-        const QString name = QStringLiteral("kdenlive-claude-%1").arg(QCoreApplication::applicationPid());
-        QLocalServer::removeServer(name);
-        m_server.setSocketOptions(QLocalServer::UserAccessOption);
-        if (!m_server.listen(name)) {
-            qWarning("Claude bridge: cannot listen: %s", qPrintable(m_server.errorString()));
-            updateButton();
-            return;
-        }
-        QObject::connect(&m_server, &QLocalServer::newConnection, this, [this]() { accept(); });
-        QObject::connect(qApp, &QCoreApplication::aboutToQuit, this, [this]() { removeAnnouncement(); });
-        announce();
         updateButton();
     }
 
@@ -1126,9 +1186,14 @@ private:
 
     void guard(const QString &method)
     {
-        static const QStringList always{QStringLiteral("ping"), QStringLiteral("dialog"), QStringLiteral("dialog_click"), QStringLiteral("dialog_set")};
+        static const QStringList always{QStringLiteral("ping"), QStringLiteral("dialog"), QStringLiteral("dialog_click"), QStringLiteral("dialog_set"),
+                                        QStringLiteral("choose"), QStringLiteral("format_folders")};
         if (always.contains(method)) {
             return;
+        }
+        if (!m_attached) {
+            fail(QStringLiteral("not_ready"), start::waiting(start::screen()) ? QStringLiteral("Kdenlive is waiting at its welcome screen. No project is open yet.")
+                                                                              : QStringLiteral("Kdenlive is still starting."));
         }
         if (!m_enabled) {
             fail(QStringLiteral("switched_off"),
@@ -1148,6 +1213,9 @@ private:
             fail(QStringLiteral("dialog_open"), QStringLiteral("A dialog is open in Kdenlive (\"%1\"). It has to be answered first.")
                                                     .arg(d.toObject().value(QStringLiteral("title")).toString()));
         }
+        if (atWork()) {
+            fail(QStringLiteral("loading"), QStringLiteral("Kdenlive is still opening a project."));
+        }
         if (!undoStack()) {
             fail(QStringLiteral("not_ready"), QStringLiteral("Kdenlive is still starting, or has no project open."));
         }
@@ -1160,9 +1228,9 @@ private:
     {
         guard(method);
         if (method == QLatin1String("ping")) {
-            QMainWindow *w = mainWindow();
+            QMainWindow *w = m_attached ? mainWindow() : nullptr;
             // Differs for every project and sequence, so a client notices when another one is in front.
-            QQuickWidget *t = w ? activeTimelineWidget() : nullptr;
+            QQuickWidget *t = w ? findTimelineWidget() : nullptr; // none when a project could not be opened
             const auto timeline = quintptr(t ? qmlObject(t, QStringLiteral("controller")) : nullptr);
             return QJsonObject{{QStringLiteral("timeline"), QString::number(timeline, 16)},
                                {QStringLiteral("bridge"), QLatin1String(BRIDGE_VERSION)},
@@ -1173,13 +1241,22 @@ private:
                                {QStringLiteral("pid"), qint64(QCoreApplication::applicationPid())},
                                {QStringLiteral("window"), w ? QJsonValue(w->windowTitle()) : QJsonValue::Null},
                                {QStringLiteral("modified"), w && w->isWindowModified()},
-                               {QStringLiteral("ready"), undoStack() != nullptr},
+                               {QStringLiteral("start"), m_attached ? QJsonValue::Null : QJsonValue(start::describe())},
+                               {QStringLiteral("ready"), t && undoStack() && !atWork()},
                                {QStringLiteral("enabled"), m_enabled},
-                               {QStringLiteral("busy"), m_depth > 1},
+                               {QStringLiteral("busy"), m_depth > 1 || atWork()},
                                {QStringLiteral("dialog"), openDialog()}};
         }
         if (method == QLatin1String("dialog")) {
             return openDialog();
+        }
+        if (method == QLatin1String("choose")) {
+            return start::choose(p.value(QStringLiteral("file")).toString(), p.value(QStringLiteral("format")).toString());
+        }
+        if (method == QLatin1String("format_folders")) {
+            // As Kdenlive looks for them itself: the names of its own formats are the paths of their files.
+            const QStringList own = QStandardPaths::locateAll(QStandardPaths::AppDataLocation, QStringLiteral("profiles/"), QStandardPaths::LocateDirectory);
+            return QJsonObject{{QStringLiteral("own"), QJsonArray::fromStringList(own)}};
         }
         if (method == QLatin1String("dialog_click")) {
             return clickDialog(p.value(QStringLiteral("button")).toString());
