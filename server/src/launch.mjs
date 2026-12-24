@@ -284,9 +284,16 @@ async function arrive(c, { from, project, fresh, direct, foreign, notes }) {
       c = instances().length ? await connect().catch(() => null) : null;
       // The add-on answers before there is any window. One that has a window without answering was opened another way.
       if (!c && foreign && Date.now() - looked > 3000) {
-        plain = (await running()).some((p) => p.window) ? plain + 1 : 0;
+        const all = await running();
+        plain = all.some((p) => p.window) ? plain + 1 : 0;
         looked = Date.now();
-        if (plain > 1 || looked - from > 30000) throw ordinary();
+        if (!all.length) {
+          // It was one that was just being closed.
+          direct = await foreign();
+          foreign = null;
+          from = Date.now();
+        }
+        if (foreign && (plain > 1 || looked - from > 30000)) throw ordinary();
       }
       // Only if Explorer never ran the launcher: a slow computer must not end up with two Kdenlives.
       if (!c && direct && Date.now() - from > 12000 && !exists(started) && !(await running()).length) {
@@ -373,18 +380,21 @@ export async function open({ project, fresh, said }) {
   const wasOpen = !!c?.info.ready;
   if (!wasOpen) {
     let direct;
-    let foreign = false;
+    const launch = async () => {
+      const begun = await start(project, chat());
+      notes.push(...begun.notes);
+      return begun.direct;
+    };
+    let foreign = null; // what to do when the one that is running, but does not answer, has ended
     if (!c) {
       const others = await running();
       // One that the launcher started a moment ago answers as soon as it can.
       const since = secondsSince(started);
-      foreign = since < 90 && others.some((p) => p.age === null || Math.abs(p.age - since) < 15);
+      if (since < 90 && others.some((p) => p.age === null || Math.abs(p.age - since) < 15)) foreign = launch;
       if (!foreign) {
         if (others.some((p) => p.window !== false)) throw ordinary();
         if (others.length) notes.push('An older Kdenlive without any window is still running. It has nothing open; the user can end it in the Task Manager.');
-        const begun = await start(project, chat());
-        direct = begun.direct;
-        notes.push(...begun.notes);
+        direct = await launch();
       }
     }
     c = await arrive(c, { from: Date.now(), project, fresh, direct, foreign, notes });

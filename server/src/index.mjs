@@ -159,7 +159,7 @@ async function withKdenlive(f, { changes = false } = {}) {
     }
     await crew.join(c.inst);
     if (!c.info.enabled) refuse('The user has switched Claude off in Kdenlive (the Claude button in the toolbar). Ask them to switch it on.');
-    if (c.info.start) refuse(startText(c.info));
+    if (c.info.start && !c.info.dialog) refuse(startText(c.info)); // a question comes first
     if (seen !== place(c)) forget(); // nothing known about another timeline helps here
     if (changes && seen && seen !== place(c)) refuse(`Another project or sequence is in front now: ${projectName(c)}. Nothing was changed. Read it with timeline, and check with the user if this is not what they meant.`);
     seen ??= place(c);
@@ -282,7 +282,7 @@ async function openTool(a) {
     seen = null;
     const { info } = c;
     if (info.ready) await crew.present(c.inst);
-    if (info.start) return [startText(info), ...notes].join('\n');
+    if (info.start && !info.dialog) return [startText(info), ...notes].join('\n');
     if (info.dialog) return [`Kdenlive ${info.kdenlive} is open.`, dialogText(info.dialog), ...notes].join('\n');
     const { W, H, fps, bin } = await readProject(c);
     const form = describeFormat({ w: W, h: H, num: fps });
@@ -303,7 +303,7 @@ async function kdenliveTool(a, me) {
   if (a.do === 'status') {
     const c = await connect();
     try {
-      if (c.info.start) return startText(c.info);
+      if (c.info.start) return c.info.dialog ? dialogText(c.info.dialog) : startText(c.info);
       const u = c.info.ready ? await c.request('undo_state').catch(() => null) : null;
       return [
         `Kdenlive ${c.info.kdenlive}, ${c.info.window}${c.info.modified ? ', unsaved changes' : ''}. Claude is ${c.info.enabled ? 'on' : 'off (the user can switch it on with the Claude button)'}.`,
