@@ -325,7 +325,7 @@ if (part === 'all' || part === 'pc') {
     const t = Date.now();
     await good('edit', edit('pauses', { do: 'remove', pauses: true, from: 100, to: 3700, of: 'A1' }));
     console.log(`     ${Date.now() - t} ms for its pauses`);
-    await good('kdenlive', { do: 'undo', count: 2 });
+    await good('kdenlive', { do: 'undo', steps: 2 });
   });
   await check('a film of hundreds of clips', async () => {
     const t = Date.now();

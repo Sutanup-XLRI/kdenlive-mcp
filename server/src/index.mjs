@@ -405,7 +405,7 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     const f = HANDLERS[params.name] || refuse(`Unknown tool ${params.name}.`);
     const a = params.arguments || {};
     const words = Object.keys(TOOLS.find((t) => t.name === params.name).inputSchema.properties);
-    const odd = Object.keys(a).filter((k) => !words.includes(k));
+    const odd = Object.keys(a).filter((k) => k !== 'agent' && !words.includes(k)); // helpers give their name with every call
     if (odd.length) refuse(`${params.name} does not know ${odd.map((k) => `"${k}"`).join(', ')}. It takes ${words.join(', ')}.`);
     me = crew.as(a.agent, params._meta?.['claudecode/toolUseId']);
     me.base = stand(a.agent);
