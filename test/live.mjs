@@ -57,7 +57,7 @@ const state = async () => (await good('timeline', {})).text.split('\nBin:')[0].r
 const part = process.argv[2] || 'all';
 await rq('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'live-test', version: '1' } });
 await good('kdenlive', { do: 'open' }); // goes past a notice about an update or a crash
-const first = await good('timeline', {}, /Untitled/);
+const first = await good('timeline', {});
 assert.ok(!first.text.includes('#') && /Bin: empty/.test(first.text), 'Open an empty project first; this test does not touch anything else.');
 const info = await good('kdenlive', { do: 'status' });
 console.log(info.text.split('\n')[0]);

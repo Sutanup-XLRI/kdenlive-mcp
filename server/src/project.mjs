@@ -15,11 +15,15 @@ export function readSnapshot(xml) {
   const p = attrs(xml.match(/<profile\b([^>]*)\/?>/)?.[1] || '');
   const fps = +p.frame_rate_num / +p.frame_rate_den;
   const bin = new Map();
+  // A clip is in the file several times: once for the bin, and again for tracks and speeds it is used in.
+  const own = new Set([...(xml.match(/<playlist\b[^>]*\bid="main_bin"[\s\S]*?<\/playlist>/)?.[0] ?? '').matchAll(/<entry\b[^>]*\bproducer="([^"]+)"/g)].map((m) => m[1]));
   for (const m of xml.matchAll(/<(producer|chain|tractor)\b([^>]*)>([\s\S]*?)<\/\1>/g)) {
     const props = Object.fromEntries([...m[3].matchAll(/<property name="([^"]+)">([^<]*)<\/property>/g)].map((x) => [x[1], unescape(x[2])]));
     const id = props['kdenlive:id'];
-    if (!id || bin.has(id)) continue;
     const a = attrs(m[2]);
+    if (!id || (bin.has(id) && !own.has(a.id))) continue;
+    // While Kdenlive works with a light copy of a film, the film itself is still what is meant.
+    if (props['kdenlive:originalurl'] && props.resource === props['kdenlive:proxy']) props.resource = props['kdenlive:originalurl'];
     const length = Number.isFinite(+props.length) ? +props.length : clock(props['kdenlive:duration'] || props.length || a.out, fps);
     const service = props.mlt_service || '';
     const stream = (k) => props[k] !== undefined && +props[k] >= 0;

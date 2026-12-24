@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EASES, animate, easeCode, sameMotion } from '../server/src/animate.mjs';
 import { align, effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
+import { readSnapshot } from '../server/src/project.mjs';
 import { beat, divide, loudness, sounds } from '../server/src/listen.mjs';
 import { balance, graded, lookOf } from '../server/src/match.mjs';
 import { above, complete } from '../server/src/room.mjs';
@@ -305,4 +306,15 @@ test('matching colours: a changed picture finds its way back, another one is lef
   const now = lookOf(paper, b.grade);
   assert.ok(now.r[4] > now.g[4] * 1.25 && now.g[4] > now.b[4] * 1.4, 'it stays orange');
   assert.deepEqual(balance(lookOf(was), lookOf(was)).grade.map((g) => Object.values(g).map((x) => +x.toFixed(3))), [[0, 1, 1], [0, 1, 1], [0, 1, 1]]);
+});
+
+test('the bin: each clip once, by its own name, also with a light copy and at another speed', () => {
+  const p = (o) => Object.entries(o).map(([k, v]) => `<property name="${k}">${v}</property>`).join('');
+  const film = { length: 720, 'kdenlive:id': 4, 'kdenlive:originalurl': '/films/drone 4k.mp4', 'kdenlive:proxy': '/cache/ee56.mkv' };
+  const xml = `<mlt><profile width="1920" height="1080" frame_rate_num="60" frame_rate_den="1"/>
+<producer id="producer0" in="0" out="359">${p({ ...film, length: 360, resource: '2:/cache/ee56.mkv', mlt_service: 'timewarp' })}</producer>
+<chain id="chain1" out="719">${p({ ...film, resource: '/cache/ee56.mkv', mlt_service: 'avformat-novalidate', video_index: 0, audio_index: 1 })}</chain>
+<playlist id="main_bin"><entry producer="chain1" in="0" out="719"/></playlist></mlt>`;
+  const { bin } = readSnapshot(xml);
+  assert.deepEqual(bin.map(({ id, name, kind, length, file }) => ({ id, name, kind, length, file })), [{ id: '4', name: 'drone 4k.mp4', kind: 'video+audio', length: 720, file: '/films/drone 4k.mp4' }]);
 });
