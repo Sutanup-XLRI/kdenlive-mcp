@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { animate } from '../server/src/animate.mjs';
+import { EASES, animate, easeCode, sameMotion } from '../server/src/animate.mjs';
 import { align, effectsOff, parseKeys, parseScene, writeScene } from '../server/src/effects.mjs';
 import { beat, divide, loudness, sounds } from '../server/src/listen.mjs';
 import { balance, graded, lookOf } from '../server/src/match.mjs';
@@ -57,11 +57,53 @@ test('keys never leave the clip', () => {
   assert.throws(() => animate({}, clip(), { in: 'sideways' }), /Unknown move/);
 });
 
+test('one change to a motion does not spoil another', () => {
+  const opacity = (r) => parseKeys(r.rect).map((k) => [k.f, k.v[4]]);
+  const both = animate({}, clip(), { in: 'fade', out: 'fade' });
+  assert.deepEqual(opacity(both), [[50, 0], [63, 1], [136, 1], [149, 0]]);
+  // a shorter entrance, and one longer than there is room for
+  assert.deepEqual(opacity(animate(both, clip(), { in: 'fade', duration: 0.2 })), [[50, 0], [55, 1], [136, 1], [149, 0]]);
+  assert.deepEqual(opacity(animate(both, clip(), { in: 'fade', duration: 9 }))[1][1], 1);
+  assert.deepEqual(animate(both, clip(), { in: 'fade', out: 'fade' }), both);
+  // a zoom and a new place leave it visible, and it still comes and goes
+  const zoomed = parseKeys(animate(both, clip(), { zoom: { to: 2 } }).rect);
+  assert.deepEqual(zoomed.map((k) => k.v[4]), [0, 1, 1, 0]);
+  assert.ok(zoomed[2].v[2] > zoomed[1].v[2]);
+  const slid = animate({}, clip(), { in: 'left+fade', out: 'bottom' });
+  const moved = parseKeys(animate(slid, clip(), { rest: { x: 75, y: 25, scale: 0.5 } }).rect);
+  assert.deepEqual(moved.map((k) => k.v), [[-960, 0, 960, 540, 0], [960, 0, 960, 540, 1], [960, 0, 960, 540, 1], [960, 1080, 960, 540, 1]]);
+  const popped = parseKeys(animate(animate({}, clip(), { in: 'pop' }), clip(), { rest: { x: 25, y: 50, scale: 0.5 } }).rect);
+  assert.deepEqual(popped[0].v, [288, 432, 384, 216, 0]);
+  // what an earlier version left invisible from start to end
+  assert.deepEqual(opacity(animate({ rect: '50=0 0 1920 1080 0;149=0 0 1920 1080 0' }, clip(), { in: 'fade' })), [[50, 0], [63, 1]]);
+  // one frame, two frames
+  assert.equal(animate({}, clip({ length: 1 }), { in: 'fade', out: 'fade' }).rect, '50=0 0 1920 1080 1');
+  assert.deepEqual(opacity(animate({}, clip({ length: 2 }), { in: 'fade', out: 'fade' })), [[50, 0], [51, 1]]);
+});
+
+test('an ease has the same name everywhere', () => {
+  for (const ease of EASES) {
+    for (const spec of [{ in: 'left', ease }, { out: 'left', ease }, { zoom: { ease } }, { keys: [{ t: 0, ease }, { t: 1 }] }]) assert.ok(animate({}, clip(), spec).count > 1, ease);
+    assert.equal(typeof easeCode(ease), 'string');
+  }
+  assert.throws(() => animate({}, clip(), { zoom: { ease: 'quick' } }), /Unknown ease "quick". Choose from: smooth, fast, linear/);
+});
+
+test('the same motion, told another way', () => {
+  const want = animate({}, clip(), { in: 'left+fade' });
+  assert.ok(sameMotion(want, want));
+  assert.ok(sameMotion({ rect: want.rect.replace(';63', ';56h=-1033.8 0 1920 1080 0.4615;63'), rotation: '50=0' }, want));
+  assert.ok(!sameMotion(animate({}, clip(), { in: 'fade' }), want));
+  assert.ok(!sameMotion({}, want));
+});
+
 test('effect stack round trip', () => {
   const xml = '<kdenlive-scene mainClip="8">\n <clip binid="5" id="8" in="50" out="149"><effects parentIn="50"><effect id="a" in="1" out="2"><property name="x">1 &amp; 2</property><property name="e"/></effect></effects></clip></kdenlive-scene>';
   const s = parseScene(xml);
   assert.deepEqual(s, { in: 50, out: 149, effects: [{ attrs: { id: 'a', in: '1', out: '2' }, props: { x: '1 & 2', e: '' } }] });
   assert.deepEqual(parseScene(writeScene(xml, s)), s);
+  const twice = parseScene('<clip in="0" out="9"><effects><effect id="qtblend"><property name="kdenlive:builtin">1</property><property name="kdenlive:builtin"/></effect></effects></clip>');
+  assert.deepEqual(twice.effects[0].props, { 'kdenlive:builtin': '1' });
   const none = parseScene(xml.replace(/<effects[\s\S]*<\/effects>/, '<effects parentIn="50"/>'));
   assert.deepEqual(none.effects, []);
 });
@@ -92,6 +134,10 @@ test('the keyframes of one effect line up', () => {
   assert.equal(props.level, '0=1;5|=1;10|=1;20=3');
   assert.equal(props.name, '0=a');
   assert.ok(!('gone' in props));
+  // New keyframes, and a setting that has kept the old times without anything happening there.
+  const anew = { rect: '0=0 0 9 9 0;13=0 0 9 9 1', rotation: '0', rotate_anchor: '0=0.5 0.5;5=0.5 0.5;49=0.5 0.5' };
+  align(anew, [{ name: 'rect' }, { name: 'rotation' }], 0, ['rect']);
+  assert.deepEqual(anew, { rect: '0=0 0 9 9 0;13=0 0 9 9 1', rotation: '0=0;13=0', rotate_anchor: '0=0.5 0.5;13=0.5 0.5' });
   const still = { rect: '0=0 0 100 100 1', rotation: '0' };
   align(still, [{ name: 'rect' }, { name: 'rotation' }], 0);
   assert.deepEqual(still, { rect: '0=0 0 100 100 1', rotation: '0' });

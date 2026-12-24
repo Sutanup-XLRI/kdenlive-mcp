@@ -3,12 +3,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import * as crew from './crew.mjs';
-import { animate } from './animate.mjs';
+import { animate, easeCode, sameMotion } from './animate.mjs';
 import { KdenliveError } from './bridge.mjs';
 import { animated, isAnimated } from './catalog.mjs';
 import { align, effectsOff, isKeyed, parseKeys, parseScene, writeKeys, writeScene } from './effects.mjs';
-import { EASE } from './animate.mjs';
-import { claim } from './history.mjs';
+import { pickFont } from './fonts.mjs';
+import { claim, withdraw } from './history.mjs';
 import { tool } from './launch.mjs';
 import { voices } from './listen.mjs';
 import { freeName, mediaFolder } from './look.mjs';
@@ -34,6 +34,7 @@ export class Editor {
     this.lines = [];
     this.moved = []; // what this edit moves and cuts, for the others who are at work
     this.split = [];
+    this.written = []; // the files of its titles
     this.steps = Symbol(); // its steps in the undo history belong together
   }
 
@@ -333,7 +334,7 @@ export class Editor {
         this.note(`${i.tag}#${i.id} ${i.name}: nobody talks there, so it stays as it is`);
         continue;
       }
-      const now = parseKeys((await this.stack(i)).scene.effects.find((e) => e.attrs.id === 'volume')?.props.level ?? '0');
+      const now = parseKeys((await this.stack(i)).scene.effects.find((e) => e.attrs.id === 'volume' && !e.off)?.props.level ?? '0');
       const level = Math.max(...now.map((k) => k.v[0]));
       const low = Math.round((level + by) * 10) / 10;
       const at = (f) => near.reduce((v, [a, b]) => Math.min(v, f <= a - fade || f >= b + fade ? level : f < a ? level + ((low - level) * (f - a + fade)) / fade : f > b ? low + ((level - low) * (f - b)) / fade : low), level);
@@ -538,7 +539,9 @@ export class Editor {
     const r = f(scene);
     for (const e of scene.effects) {
       if (e.off) e.props.disable = '1';
-      align(e.props, animated(this.c.inst.exe, e.attrs.id), scene.in);
+      // Kdenlive keeps its built-in effects when the others are taken off, and takes over what this one says.
+      if (BUILTIN in e.props) e.props[BUILTIN] = '1';
+      align(e.props, animated(this.c.inst.exe, e.attrs.id), scene.in, e.lead);
     }
     await this.c.request('effects', { item: i.id, xml: writeScene(xml, scene) });
     return { r, now: (await this.stack(i)).scene };
@@ -546,8 +549,9 @@ export class Editor {
 
   async motion(i, spec) {
     if (i.audioTrack) refuse(`${i.name} on ${i.tag} is sound; there is no picture to move.`);
+    const own = (x) => x.attrs.id === 'qtblend' && !x.props['kdenlive:hiddenbuiltin'];
     const { r, now } = await this.change(i, (scene) => {
-      let e = scene.effects.find((x) => x.attrs.id === 'qtblend' && !x.props['kdenlive:hiddenbuiltin']) || scene.effects.find((x) => x.attrs.id === 'qtblend');
+      let e = this.effectOf(scene, 'qtblend', own);
       if (!e) scene.effects.push((e = { attrs: { id: 'qtblend' }, props: { rotate_center: '1', distort: '0', compositing: '0' } }));
       let k;
       try {
@@ -555,14 +559,21 @@ export class Editor {
       } catch (err) {
         refuse(err.message);
       }
+      Object.assign(e, { off: false, lead: ['rect', 'rotation'] });
       e.props.rect = k.rect;
       e.props.rotation = k.rotation;
-      e.off = false;
       return k;
     });
-    const got = now.effects.find((x) => x.attrs.id === 'qtblend');
-    if (!got || parseKeys(got.props.rect).length !== r.count) refuse(`Kdenlive did not take the keyframes on ${i.name}.`);
+    const moves = now.effects.filter((x) => own(x) && !x.off);
+    if (moves.length > 1 && moves.every((x) => BUILTIN in x.props)) refuse(`${i.name} (#${i.id}) carries more than one Transform effect of Kdenlive's own, and Kdenlive does not let go of them. Delete this clip and place it again from the bin, then animate that one.`);
+    if (!moves.some((x) => sameMotion(x.props, r))) refuse(`Kdenlive did not take the keyframes on ${i.name}: it has ${moves.map((x) => x.props.rect).join(' and ') || 'none'}, and should have ${r.rect}.`);
     return r.count;
+  }
+
+  // The effect of that kind which is at work on a clip. If there is none, one that is switched off.
+  effectOf(scene, id, fits = (x) => x.attrs.id === id) {
+    const all = scene.effects.filter(fits);
+    return all.find((x) => !x.off) || all.find((x) => !(BUILTIN in x.props)) || all[0];
   }
 
   async animate(o) {
@@ -588,9 +599,12 @@ export class Editor {
       return (isAnimated(this.c.inst.exe, id, name) || /^\s*-?\d+[^\d=\s]?=/.test(now)) && !plain.includes('=') ? `${scene.in}=${plain}` : plain;
     }
     const keys = v.map(([t, x, ease]) => {
-      if (ease !== undefined && !(ease in EASE)) refuse(`Unknown ease "${ease}". Choose from: ${Object.keys(EASE).join(', ')}.`);
       const f = Math.min(i.duration - 1, Math.max(0, this.t(t)));
-      return { f: scene.in + f, ease: EASE[ease ?? 'linear'], v: String(x).trim().split(/\s+/).map(Number) };
+      try {
+        return { f: scene.in + f, ease: easeCode(ease), v: String(x).trim().split(/\s+/).map(Number) };
+      } catch (e) {
+        return refuse(e.message);
+      }
     });
     if (keys.some((k) => k.v.some(Number.isNaN))) refuse(`${name}: keyframe values have to be numbers.`);
     return writeKeys(keys.sort((a, b) => a.f - b.f));
@@ -613,7 +627,9 @@ export class Editor {
     for (const ref of list(o.clip)) {
       let i = this.clip(ref);
       const stackOf = async (x) => (await this.stack(x)).scene;
-      const has = (s) => s.effects.some((e) => e.attrs.id === o.id);
+      // One of Kdenlive's own that is switched off is not there yet, for the user.
+      const has = (s) => s.effects.some((e) => e.attrs.id === o.id && !(e.off && BUILTIN in e.props));
+      const asleep = (s) => s.effects.some((e) => e.attrs.id === o.id);
       let stack = await stackOf(i);
       if (!has(stack) && i.partner) {
         // Sound effects belong on the sound half of a clip, picture effects on the picture half.
@@ -623,6 +639,7 @@ export class Editor {
       if (!has(stack)) {
         if (o.remove) refuse(`${i.name} has no effect "${o.id}". It has: ${stack.effects.map((e) => e.attrs.id).join(', ') || 'none'}.`);
         const added = async (x) => {
+          if (asleep(await stackOf(x))) return !!(await this.change(x, (scene) => (this.effectOf(scene, o.id).off = false)));
           await this.call('model', 'addClipEffect', x.id, o.id);
           return has(await stackOf(x));
         };
@@ -634,18 +651,20 @@ export class Editor {
       }
       if (o.remove || o.set || o.on !== undefined) {
         const { now } = await this.change(i, (scene) => {
-          const e = scene.effects.find((x) => x.attrs.id === o.id);
+          const e = this.effectOf(scene, o.id);
+          if (o.remove && BUILTIN in e.props) return (e.off = true); // Kdenlive only lets it be switched off
           if (o.remove) return scene.effects.splice(scene.effects.indexOf(e), 1);
           for (const [k, v] of Object.entries(o.set || {})) {
             if (!(k in e.props)) refuse(`${o.id} has no setting "${k}". It has: ${settings(e)}.`);
             e.props[k] = this.value(o.id, k, v, i, scene, e.props[k]);
           }
+          e.lead = Object.keys(o.set || {}).filter((k) => isKeyed(o.set[k]));
           if (o.on !== undefined) e.off = !o.on;
         });
         stack = now;
         if (!!o.remove === has(stack)) refuse(`Kdenlive did not ${o.remove ? 'remove' : 'keep'} ${o.id} on ${i.name}.`);
       }
-      const e = stack.effects.find((x) => x.attrs.id === o.id);
+      const e = this.effectOf(stack, o.id);
       if (o.on !== undefined && e.off === o.on) refuse(`Kdenlive did not switch ${o.id} ${o.on ? 'on' : 'off'}.`);
       for (const [k, v] of Object.entries(o.set || {})) {
         const [got, want] = [parseKeys(e.props[k] ?? '')[0]?.v[0], Number(v)];
@@ -709,6 +728,14 @@ export class Editor {
     }
   }
 
+  // Kdenlive takes another font without a word if it does not know the one it is given.
+  async font(o) {
+    if (o.font === undefined) return o;
+    const has = await this.c.request('fonts', { name: String(o.font) });
+    const known = Object.keys(has);
+    return { ...o, ...(pickFont(o, has) ?? refuse(`This computer has no font "${o.font}".${known.length ? ` It has: ${known.slice(0, 12).join(', ')}.` : ''} Name another, or leave font out.`)) };
+  }
+
   async titleFile(o) {
     const frames = this.t(o.length ?? 4);
     let xml;
@@ -721,9 +748,13 @@ export class Editor {
     // The project keeps pointing at this file, so it lives with the project's other media.
     const file = freeName(path.join(mediaFolder(this.c), 'titles'), name, '.kdenlivetitle');
     fs.writeFileSync(file, xml);
+    this.written.push(file);
     return file;
   }
 }
+
+// Kdenlive's mark on the effects every clip can have from the start: Transform, and Volume for sound.
+const BUILTIN = 'kdenlive:builtin';
 
 const settings = (e) => Object.entries(e.props).filter(([k]) => !k.startsWith('kdenlive:')).map(([k, v]) => `${k}=${v.length > 80 ? v.slice(0, 80) + '…' : v}`).join(', ');
 
@@ -796,14 +827,26 @@ export async function edit(c, { ops, label, agent, quick }, me = crew.as(agent))
   return crew.inTurn(() => carryOut(ed, { ops, label, agent, quick }, me));
 }
 
-async function carryOut(ed, { ops, label, agent, quick }, me) {
+// All of it, or nothing: a clip that came into the bin for an edit that failed goes again.
+async function carryOut(ed, what, me) {
+  try {
+    return await perform(ed, what, me);
+  } catch (e) {
+    if (e.code === 'gone') throw e;
+    if (await withdraw(ed.c, ed.steps).catch(() => false)) for (const f of ed.written) fs.rmSync(f, { force: true });
+    else e.message += ' What had come into the bin for it is still there, unused.';
+    throw e;
+  }
+}
+
+async function perform(ed, { ops, label, agent, quick }, me) {
   const { c } = ed;
   const names = ops.map((o) => o.do);
 
   // Files and titles go into the bin first: Kdenlive reads those in the background.
   const files = ops.filter((o) => o.do === 'place' && o.file).map((o) => o.file);
   const titles = new Map();
-  for (const o of ops) if (o.do === 'title') titles.set(o, await ed.titleFile(o));
+  for (const o of ops) if (o.do === 'title') titles.set(o, await ed.titleFile(await ed.font(o)));
   if (files.length || titles.size) {
     const got = await ed.bring([...new Set([...files, ...titles.values()])]);
     ops = ops.map((o) => {

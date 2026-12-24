@@ -29,22 +29,22 @@ import { WINDOW, useWindow } from './window.mjs';
 const VERSION = '1.1.0';
 
 const time = { type: ['number', 'string'] };
-const OPS = `Ops, in order. Times: seconds (12.5), "m:ss.cc", "h:mm:ss" or frames ("120f"). "playhead" = where the user is now. clip = id (8), "V1@12.5" (track@time), "last" (just placed) or "selected" (what the user has selected). [x] = optional.
+const OPS = `Ops, in order. Times: seconds (12.5), "m:ss.cc", "h:mm:ss" or frames ("120f"). "playhead" = where the user is now. clip = id (8), "V1@12.5" (track@time), "last" (just placed) or "selected" (what the user has selected); [8, 9] for several. [x] = optional.
 place {clip: bin id/name | file: full path, track, at: time|"end", [in, out | length], [only:"video"|"audio"], [room:"push"|"replace"]}
-title {text, at, [length=4, track=next free one above the footage, position:"center"|"lower-third"|"top"|"bottom"|"upper-third"|%, size, font, color, align, box:color, outline, shadow:false, typewriter:frames per letter]}
+title {text, at, [length=4, track=next free one above the footage, position:"center"|"lower-third"|"top"|"bottom"|"upper-third"|%, size, font: "Montserrat Medium", color, align, box:color, outline, shadow:false, typewriter:frames per letter]}
 cut {at: time|[times], [track|clip]}  – default: all unlocked tracks
 trim {clip, [start], [end], [ripple]}  – new timeline start/end
-move {clip, [at|by], [track]}   slip {clip, by}   delete {clip|[clips], [ripple]}
+move {clip, [at|by], [track]}   slip {clip, by}   delete {clip, [ripple]}
 remove {from, to | ranges:[[from, to],…] | pauses: seconds, e.g. 0.5, [of: track with the voice], [leave=0.2], [from, to]; [keep: track|[tracks] that run on uncut, such as music], [close=true]}  – cuts sections, or every pause that long, out of all tracks and closes up; all times as they are before
 gap {at, length, [track]}   speed {clip, percent, [keep_pitch]}   enable {clip, on}  – a clip on an audio track: just its sound
 fade {clip, [in], [out]}   crossfade {clip, [length=1, 0 removes it], [side:"start"|"end"]}
-animate {clip, [in, out: left|right|top|bottom|fade|zoom|pop|spin, joined with "+"], [duration=0.5, out_duration], [ease: smooth|linear|fast|spring|bounce|soft], [zoom:{from=1,to=1.15,x,y (focus %), start, duration, ease}], [keys:[{t, x, y (px offset), scale, rotate, opacity 0-1, ease}]]}
+animate {clip, [in, out: left|right|top|bottom|fade|zoom|pop|spin, joined with "+"], [duration=0.5, out_duration], [ease], [zoom:{from=1,to=1.15,x,y (focus %), start, duration, ease}], [keys:[{t, x, y (px offset), scale, rotate, opacity 0-1, ease}]]}  – in, out and zoom each leave the others as they are
 transform {clip, [scale, x, y (centre %), rotate, opacity]}  – resting size and place, e.g. picture-in-picture
 effect {clip|track, id, [set:{param: value | [[t, value, ease]]}], [remove], [on]}  – find ids and params with kdenlive find
-match {clip|[clips]|track, like: a clip that looks right, best of the same scene, [strength=0-1]}  – measures the pictures and evens out brightness, contrast and cast with lift_gamma_gain; then look
+match {clip|track, like: a clip that looks right, best of the same scene, [strength=0-1]}  – measures the pictures and evens out brightness, contrast and cast with lift_gamma_gain; then look
 volume {clip, db: number|[[t, db]]}   duck {clip|track: the music, under: track with the voice, [db=-12], [fade=0.4]}  – music goes down wherever somebody talks
 marker {at, text, [category 0-9], [delete]}   track {track, [name, lock, off]}   add_track {kind:"video"|"audio", [name, above|below: track]}
-place and title also take animate:{…}. keys/effect ease: linear|hold|soft|in|out|fast-in|fast-out|spring-in|spring|bounce-in|bounce.`;
+place and title also take animate:{…}. ease, the same names everywhere: smooth (usual)|linear|fast|soft|spring|bounce, or exactly in|out|fast-in|fast-out|spring-in|bounce-in|hold.`;
 
 const TOOLS = [
   {
@@ -152,6 +152,11 @@ const place = (c) => `${c.info.pid} ${c.info.timeline} ${projectName(c)}`;
 async function withKdenlive(f, { changes = false } = {}) {
   const c = await connect();
   try {
+    // Building its window, or reading a project: that ends by itself.
+    for (const from = Date.now(); !c.info.ready && !c.info.dialog && !c.info.start?.waiting && Date.now() - from < 30000; ) {
+      await new Promise((r) => setTimeout(r, 250));
+      c.info = await c.send('ping', {}, 25000);
+    }
     await crew.join(c.inst);
     if (!c.info.enabled) refuse('The user has switched Claude off in Kdenlive (the Claude button in the toolbar). Ask them to switch it on.');
     if (c.info.start) refuse(startText(c.info));
@@ -193,7 +198,8 @@ async function timelineTool(a, me) {
 async function editTool(a, me) {
   return withKdenlive(async (c) => {
     await safely(c);
-    const lines = await edit(c, await resolveHere(c, a), me);
+    const ops = Array.isArray(a.ops) ? a.ops.map((o) => (o?.clips !== undefined && o.clip === undefined ? { ...o, clip: o.clips } : o)) : a.ops;
+    const lines = await edit(c, await resolveHere(c, { ...a, ops }), me);
     me.did = a.label || `${lines.length} change${lines.length > 1 ? 's' : ''}`;
     return andCopy(lines.join('\n'));
   }, { changes: true });
@@ -346,10 +352,18 @@ async function kdenliveTool(a, me) {
       case 'render':
         return render(c, { ...(await resolveHere(c, { from: a.from, to: a.to })), file: a.path, height: a.height });
       case 'dialog': {
+        const was = await c.send('dialog');
+        if (!was) return 'No dialog is open in Kdenlive now. If there was one, it has been answered already.';
         for (const [name, value] of Object.entries(a.set || {})) await c.send('dialog_set', { name, value });
-        if (a.button) await c.send('dialog_click', { button: a.button });
-        const d = await c.send('dialog');
-        return d ? dialogText(d) : 'No dialog is open.';
+        if (!a.button) return dialogText(await c.send('dialog'));
+        await c.send('dialog_click', { button: a.button });
+        // Kdenlive carries out what was chosen, which can take a moment or bring up the next question.
+        let d = was;
+        for (let i = 0; d && d.title === was.title && String(d.text) === String(was.text) && i < 20; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          d = await c.send('dialog', {}, 30000);
+        }
+        return `Clicked "${a.button}" in "${was.title}". ${d ? dialogText(d) : 'The dialog is closed.'}`;
       }
       default:
         return refuse(`Unknown: ${a.do}`);

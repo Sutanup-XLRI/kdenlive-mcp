@@ -273,11 +273,20 @@ async function start(project, chat) {
  * Wait until the Kdenlive that is starting has a project, asks something, or stands at its welcome screen.
  * What the user has already decided is answered there: a project to open, or the format of a new one.
  */
-async function arrive(c, { from, project, fresh, direct, notes }) {
+async function arrive(c, { from, project, fresh, direct, foreign, notes }) {
   let said = false; // a choice was made at the welcome screen
+  let asks = 0; // since when a dialog is open
+  let plain = 0;
+  let looked = Date.now();
   for (; Date.now() - from < 55000; await sleep(300)) {
     if (!c) {
       c = instances().length ? await connect().catch(() => null) : null;
+      // The add-on answers before there is any window. One that has a window without answering was opened another way.
+      if (!c && foreign && Date.now() - looked > 3000) {
+        plain = (await running()).some((p) => p.window) ? plain + 1 : 0;
+        looked = Date.now();
+        if (plain > 1 || looked - from > 30000) throw ordinary();
+      }
       // Only if Explorer never ran the launcher: a slow computer must not end up with two Kdenlives.
       if (!c && direct && Date.now() - from > 12000 && !exists(started) && !(await running()).length) {
         direct();
@@ -293,8 +302,11 @@ async function arrive(c, { from, project, fresh, direct, notes }) {
       }
     }
     const at = c.info.start;
-    if (c.info.ready || c.info.dialog) return c;
-    if (!at?.waiting || said) continue;
+    if (c.info.ready) return c;
+    // On its very first start Kdenlive shows a window that checks the computer and closes by itself.
+    asks = c.info.dialog ? asks || Date.now() : 0;
+    if (asks && Date.now() - asks > 2000) return c;
+    if (asks || !at?.waiting || said) continue;
     if (at.welcome && !project && !fresh) return c;
     if (at.crashed) notes.push('Kdenlive says that it was not closed properly last time. Nothing needs to be done about that. (Its Reset button would put all of the user\'s Kdenlive settings back; do not suggest it.)');
     const format = at.welcome && fresh ? await formatName(c, fresh) : null;
@@ -304,6 +316,8 @@ async function arrive(c, { from, project, fresh, direct, notes }) {
   c?.close();
   throw new KdenliveError('slow_start', 'Kdenlive is still starting. The first start after switching the computer on can take more than a minute. Call this again: it goes on waiting for the same window.');
 }
+
+const ordinary = () => new KdenliveError('without_bridge', 'Kdenlive is already open, but it was started the ordinary way, without the Claude button. Ask the user to save and close it, then call this again. (Opening it from the "Kdenlive + Claude" desktop shortcut avoids this.)');
 
 const bare = (name) => name.replace(/\\/g, '/').split('/').pop().replace(/\.kdenlive$/i, '').toLowerCase();
 const manage = (c, name, ...args) => c.request('call', { object: 'projectmanager', name, args }, 60000);
@@ -358,21 +372,21 @@ export async function open({ project, fresh, said }) {
   const wasOpen = !!c?.info.ready;
   if (!wasOpen) {
     let direct;
+    let foreign = false;
     if (!c) {
       const others = await running();
-      // One that was started with the add-on a moment ago answers as soon as it can.
-      const coming = secondsSince(started) < 90 && others.some((p) => p.age === null || p.age < 90);
-      if (!coming) {
-        if (others.some((p) => p.window !== false)) {
-          throw new KdenliveError('without_bridge', 'Kdenlive is already open, but it was started the ordinary way, without the Claude button. Ask the user to save and close it, then call this again. (Opening it from the "Kdenlive + Claude" desktop shortcut avoids this.)');
-        }
+      // One that the launcher started a moment ago answers as soon as it can.
+      const since = secondsSince(started);
+      foreign = since < 90 && others.some((p) => p.age === null || Math.abs(p.age - since) < 15);
+      if (!foreign) {
+        if (others.some((p) => p.window !== false)) throw ordinary();
         if (others.length) notes.push('An older Kdenlive without any window is still running. It has nothing open; the user can end it in the Task Manager.');
         const begun = await start(project, chat());
         direct = begun.direct;
         notes.push(...begun.notes);
       }
     }
-    c = await arrive(c, { from: Date.now(), project, fresh, direct, notes });
+    c = await arrive(c, { from: Date.now(), project, fresh, direct, foreign, notes });
   }
   try {
     // By now the chat that asked has been written down, if it was not before.
@@ -387,10 +401,6 @@ export async function open({ project, fresh, said }) {
       c.info = await c.send('ping', {}, 25000);
       const { W, H, fps } = await projectInfo(c);
       if (W !== fresh.w || H !== fresh.h || Math.abs(fps - fresh.num / fresh.den) > 0.01) notes.push(`Careful: Kdenlive made it ${describeFormat({ w: W, h: H, num: fps })} instead of ${describeFormat(fresh)}.`);
-    }
-    if (fetching) {
-      await Promise.race([fetching, sleep(30000)]);
-      if (noNode) notes.push(`The chat inside Kdenlive needs Node.js, and it could not be downloaded (${noNode}). Everything else works without it.`);
     }
     return { c, notes };
   } catch (e) {
