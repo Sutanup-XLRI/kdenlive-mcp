@@ -2251,6 +2251,9 @@ private:
             m_beside->inside(on);
             m_dock->setVisible(on);
             if (on) {
+                if (m_hint) {
+                    m_hint->hide(); // the user has chosen the other chat
+                }
                 m_dock->raise();
                 panel->focusInput();
             }

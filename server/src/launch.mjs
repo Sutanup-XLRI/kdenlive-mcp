@@ -204,7 +204,8 @@ const started = path.join(HOME, 'started.txt'); // written whenever Kdenlive is 
 function writeLauncher(exe, plugins, project) {
   const cmd = path.join(HOME, project ? 'Open a project.cmd' : 'Kdenlive with Claude.cmd');
   const s = (x) => x.replace(/%/g, '%%');
-  const text = ['@echo off', 'chcp 65001 >nul', `set "QT_PLUGIN_PATH=${s(plugins)}"`, `set "QT_QPA_GENERIC_PLUGINS=${PLUGINS}"`, 'echo started> "%~dp0started.txt"', `cd /d "${s(path.dirname(exe))}"`, `start "" "${s(exe)}" ${project ? `"${s(project)}"` : '%*'}`, ''].join('\r\n');
+  const own = path.relative(HOME, plugins); // from where the file is, so that a user's name in other letters is not in it
+  const text = ['@echo off', 'chcp 65001 >nul', `set "QT_PLUGIN_PATH=${own.startsWith('..') || path.isAbsolute(own) ? s(plugins) : `%~dp0${s(own)}`}"`, `set "QT_QPA_GENERIC_PLUGINS=${PLUGINS}"`, 'echo started> "%~dp0started.txt"', `cd /d "${s(path.dirname(exe))}"`, `start "" "${s(exe)}" ${project ? `"${s(project)}"` : '%*'}`, ''].join('\r\n');
   put(cmd, text);
   return cmd;
 }
