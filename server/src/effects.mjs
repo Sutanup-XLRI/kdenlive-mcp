@@ -9,10 +9,13 @@ const BLOCK = /<effects\b[^>]*?\/>|<effects\b[\s\S]*?<\/effects>/;
 export function parseScene(xml) {
   const clip = attrs(xml.match(/<clip\b([^>]*)>/)?.[1] || '');
   const block = xml.match(BLOCK)?.[0] || '';
-  const effects = [...block.matchAll(/<effect\b([^>]*?)(?:\/>|>([\s\S]*?)<\/effect>)/g)].map((m) => ({
-    attrs: attrs(m[1]),
-    props: Object.fromEntries([...(m[2] || '').matchAll(/<property\s+name="([^"]*)"\s*(?:\/>|>([\s\S]*?)<\/property>)/g)].map((p) => [unescape(p[1]), unescape(p[2] || '')])),
-  }));
+  const effects = [...block.matchAll(/<effect\b([^>]*?)(?:\/>|>([\s\S]*?)<\/effect>)/g)].map((m) => {
+    const props = {};
+    for (const [, name, value] of (m[2] || '').matchAll(/<property\s+name="([^"]*)"\s*(?:\/>|>([\s\S]*?)<\/property>)/g)) {
+      if (value || !(unescape(name) in props)) props[unescape(name)] = unescape(value || ''); // its own marks come twice, the second time empty
+    }
+    return { attrs: attrs(m[1]), props };
+  });
   return { in: +clip.in || 0, out: +clip.out || 0, effects };
 }
 
@@ -60,14 +63,19 @@ export function valueAt(keys, f) {
  * Kdenlive wants the keyframes of all settings of an effect at the same times, and warns the user
  * about each one it has to add. A setting that lacks one gets the value it has there anyway.
  * @param animated [{name, fallback}]  the settings that can change over time
+ * @param lead     names of those that were just written: their times count, not old ones at which nothing happens
  */
-export function align(props, animated, at) {
+export function align(props, animated, at, lead = []) {
   const plain = (v) => v !== undefined && parseKeys(v, at).length > 0 && String(v).split(';').every((k) => /^\s*(-?\d+[^\d=\s]?=)?\s*-?[\d.]+(e-?\d+)?(\s+-?[\d.]+(e-?\d+)?)*\s*$/.test(k));
-  const all = animated.map(({ name, fallback }) => [name, props[name] ?? fallback]).filter(([, v]) => plain(v)).map(([name, v]) => [name, parseKeys(v, at)]);
-  const times = [...new Set(all.flatMap(([, keys]) => keys.map((k) => k.f)))].sort((a, b) => a - b);
-  if (times.length < 2) return;
+  // Newer versions of Kdenlive have more of them than the description of the effect that was read.
+  const more = Object.keys(props).filter((k) => /=[^;]*;\s*-?\d+[^\d=\s]?=/.test(props[k]) && !animated.some((a) => a.name === k)).map((name) => ({ name }));
+  const all = [...animated, ...more].map(({ name, fallback }) => [name, props[name] ?? fallback]).filter(([, v]) => plain(v)).map(([name, v]) => [name, parseKeys(v, at)]);
+  const still = (keys) => keys.every((k) => String(k.v) === String(keys[0].v));
+  const led = all.some(([name]) => lead.includes(name));
+  const times = [...new Set(all.filter(([name, keys]) => !led || lead.includes(name) || !still(keys)).flatMap(([, keys]) => keys.map((k) => k.f)))].sort((a, b) => a - b);
+  if (times.length < 2 && all.every(([, keys]) => keys.length < 2)) return;
   for (const [name, keys] of all) {
-    if (keys.length === times.length) continue;
+    if (keys.length === times.length && keys.every((k, n) => k.f === times[n])) continue;
     props[name] = writeKeys(times.map((f) => keys.find((k) => k.f === f) || { f, ease: keys.filter((k) => k.f < f).pop()?.ease ?? '', v: valueAt(keys, f) }));
   }
 }

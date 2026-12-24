@@ -31,7 +31,7 @@ export function titleXml(o, { W, H, frames }) {
     alignment: align, 'box-height': height, 'box-width': W - 2 * margin,
     font: o.font ?? 'Segoe UI', 'font-color': rgba(o.color, '#ffffff'), 'font-italic': o.italic ? 1 : 0,
     'font-outline': o.outline ?? 0, 'font-outline-color': rgba(o.outline_color, '#000000'),
-    'font-pixel-size': size, 'font-underline': 0, 'font-weight': o.bold === false ? 400 : 700,
+    'font-pixel-size': size, 'font-underline': 0, 'font-weight': o.weight ?? (o.bold === false ? 400 : 700),
     'letter-spacing': o.spacing ?? 0, 'line-spacing': 0,
     shadow: `${o.shadow === false ? 0 : 1};#a0000000;${Math.max(2, Math.round(size / 12))};${Math.round(size / 30)};${Math.round(size / 30)}`,
     'tab-width': 80, typewriter: `${o.typewriter ? 1 : 0};${o.typewriter > 1 ? Math.round(o.typewriter) : 2};1;0;0`,

@@ -48,3 +48,15 @@ export async function undo(c, { steps = 1, any }, again = false) {
   }
   return done.length ? `${again ? 'Redid' : 'Undid'}: ${done.join(', ')}` : `There is nothing to ${again ? 'redo' : 'undo'}.`;
 }
+
+/** Take back the steps of one group, as long as they are the latest. Answers whether none is left. */
+export async function withdraw(c, group) {
+  for (;;) {
+    const u = await c.request('undo_state');
+    if (u.next_undo === null || whose(c, u.index - 1, u.next_undo)?.group !== group) break;
+    await c.request('undo');
+    known.delete(key(c, u.index - 1));
+  }
+  const prefix = key(c, '');
+  return ![...known].some(([k, step]) => k.startsWith(prefix) && step.group === group);
+}

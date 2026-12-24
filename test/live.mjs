@@ -56,6 +56,7 @@ const state = async () => (await good('timeline', {})).text.split('\nBin:')[0].r
 
 const part = process.argv[2] || 'all';
 await rq('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'live-test', version: '1' } });
+await good('kdenlive', { do: 'open' }); // goes past a notice about an update or a crash
 const first = await good('timeline', {}, /Untitled/);
 assert.ok(!first.text.includes('#') && /Bin: empty/.test(first.text), 'Open an empty project first; this test does not touch anything else.');
 const info = await good('kdenlive', { do: 'status' });
@@ -93,6 +94,36 @@ if (part === 'all' || part === 'edits') {
   await check('a failing list of edits changes nothing', async () => {
     const before = await state();
     await bad('edit', edit('x', { do: 'delete', clip: 'V2@6' }, { do: 'cut', at: 3 }, { do: 'move', clip: 'V1@1', by: -10 }), /Op 3 \(move\).*unchanged/s);
+    assert.equal(await state(), before);
+  });
+  await check('a failed edit leaves nothing in the bin', async () => {
+    const before = (await good('timeline', {})).text;
+    const titles = path.join(os.homedir(), 'Videos', 'Kdenlive Claude', 'titles');
+    const files = () => (fs.existsSync(titles) ? fs.readdirSync(titles).length : 0);
+    const had = files();
+    fs.copyFileSync(two, path.join(dir, 'left over.mp4'));
+    await bad('edit', edit('x', { do: 'title', text: '3', at: 1, track: 'V1' }), /unchanged/);
+    await bad('edit', edit('x', { do: 'title', text: '2', at: 30 }, { do: 'title', text: 'Two', at: 40, track: 'V2' }, { do: 'animate', clip: 'last', in: 'fade', ease: 'quick' }), /Unknown ease "quick"/);
+    await bad('edit', edit('x', { do: 'place', file: path.join(dir, 'left over.mp4'), track: 'V1', at: 2 }), /unchanged/);
+    await bad('edit', edit('x', { do: 'title', text: 'x', at: 30, font: 'No Such Font Medium' }), /has no font/);
+    assert.equal((await good('timeline', {})).text, before);
+    assert.equal(files(), had);
+  });
+  await check('titles animated again and again', async () => {
+    const before = await state();
+    for (const length of [0.04, 0.1, 0.3, 0.7, 1.3, 2]) await good('edit', edit('short', { do: 'title', text: `L ${length}`, at: 30, track: 'V2', length, animate: { in: 'fade', out: 'fade' } }, { do: 'delete', clips: ['last'] }));
+    const r = await good('edit', edit('title', { do: 'title', text: 'Again', at: 30, track: 'V2', length: 2 }));
+    const clip = r.text.match(/#(\d+)/)[1];
+    for (const a of [{ in: 'fade' }, { in: 'bottom+fade', ease: 'fast' }, { out: 'fade' }, { in: 'fade', duration: 0.2 }, { in: 'pop' }, { in: 'fade', duration: 3 }, { zoom: { to: 1.2, ease: 'smooth' } }, { in: 'fade', out: 'fade' }, { keys: [{ t: 0, x: -300, ease: 'fast' }, { t: 1, x: 0 }] }, { in: 'left', ease: 'in' }]) await good('edit', edit('again', { do: 'animate', clip, ...a }));
+    // The user looks at it, which is when Kdenlive gives a clip its built-in effects.
+    await good('advanced', { do: 'call', object: 'model', name: 'requestAddToSelection', args: [+clip, true, true] });
+    await new Promise((r) => setTimeout(r, 700));
+    for (const a of [{ in: 'fade' }, { out: 'fade' }, { zoom: { to: 1.3 } }, { in: 'right+fade', out: 'fade', duration: 0.4 }]) await good('edit', edit('again', { do: 'animate', clip, ...a }));
+    await good('edit', edit('place', { do: 'transform', clip, x: 30, y: 30, scale: 0.5 }));
+    const seen = (await good('timeline', { from: 29, to: 33, bin: false })).text;
+    assert.equal(seen.match(/qtblend|Transform/g)?.length ?? 1, 1, seen);
+    await good('advanced', { do: 'call', object: 'model', name: 'requestClearSelection', args: [false] });
+    await good('kdenlive', { do: 'undo', steps: 22 });
     assert.equal(await state(), before);
   });
   await check('helpers stay in step when one of them shortens the film', async () => {

@@ -34,6 +34,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontDatabase>
 #include <QGenericPlugin>
 #include <QImage>
 #include <QJsonArray>
@@ -1285,6 +1286,9 @@ private:
         if (method == QLatin1String("here")) {
             return here();
         }
+        if (method == QLatin1String("fonts")) {
+            return fonts(p.value(QStringLiteral("name")).toString());
+        }
         if (method == QLatin1String("clip_xml")) {
             return clipXml(p.value(QStringLiteral("clip")).toInt());
         }
@@ -1403,6 +1407,25 @@ private:
             stack->undo();
             settleEffectPanel();
         }
+    }
+
+    /// The fonts of this computer that begin with the same word: {family: [[style, weight, slanted], …]}.
+    static QJsonObject fonts(const QString &name)
+    {
+        QJsonObject found;
+        const QStringList families = QFontDatabase::families();
+        for (const QString &family : families) {
+            if (!family.startsWith(name.section(QLatin1Char(' '), 0, 0, QString::SectionSkipEmpty), Qt::CaseInsensitive)) {
+                continue;
+            }
+            QJsonArray styles;
+            const QStringList names = QFontDatabase::styles(family);
+            for (const QString &style : names) {
+                styles.append(QJsonArray{style, QFontDatabase::weight(family, style), QFontDatabase::italic(family, style)});
+            }
+            found.insert(family, styles);
+        }
+        return found;
     }
 
     // Replace a clip's effects by those in a <kdenlive-scene>, leaving the clips it is
