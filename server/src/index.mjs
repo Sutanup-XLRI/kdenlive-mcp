@@ -280,6 +280,7 @@ async function openTool(a) {
   try {
     seen = null;
     const { info } = c;
+    if (info.ready) await crew.present(c.inst);
     if (info.start) return [startText(info), ...notes].join('\n');
     if (info.dialog) return [`Kdenlive ${info.kdenlive} is open.`, dialogText(info.dialog), ...notes].join('\n');
     const { W, H, fps, bin } = await readProject(c);
@@ -289,7 +290,6 @@ async function openTool(a) {
       `Kdenlive ${info.kdenlive} is open with ${fresh ? 'a new project' : empty ? 'an empty project' : 'the project'} ${projectName(c)}: ${form}. Claude is ${info.enabled ? 'on' : 'off (the user can switch it on with the Claude button)'}.`,
       empty && !fresh ? 'If the film needs another format, start one with kdenlive {do:"new", format} before the first clip goes in.' : '',
       ...notes,
-      OWN ? '' : await beside(c),
     ].filter(Boolean).join('\n');
   } finally {
     c.close();
@@ -411,7 +411,7 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     me.base = stand(a.agent);
     const r = await f(a, me);
     me.idle(true);
-    const more = news(me.base, a.agent);
+    const more = [news(me.base, a.agent), await beside(params.name === 'kdenlive' && a.do === 'open')].filter(Boolean).join('\n');
     const content = typeof r === 'string' ? [{ type: 'text', text: r }] : r;
     return { content: more ? [...content, { type: 'text', text: more }] : content };
   } catch (e) {
