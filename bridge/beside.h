@@ -396,8 +396,15 @@ private:
     void follow(const QRect &room)
     {
         QRect right(QPoint(m_kdenliveAt.right() + 1, m_kdenliveAt.top()), QPoint(room.right(), m_kdenliveAt.bottom()));
-        if (right.width() < m_least) { // no room for both
+        if (right.width() < m_least) { // too little room: Kdenlive gives way, as far as it can
             right.setLeft(room.right() - m_least + 1);
+            QRect rest = m_kdenliveAt;
+            rest.setRight(right.left() - 1);
+            if (rest.width() < right.width()) {
+                rest.setLeft(room.left());
+            }
+            Desk::place(own(), rest, true);
+            m_kdenliveAt = Desk::seen(own());
         }
         m_to = right;
         m_settling = 1;
