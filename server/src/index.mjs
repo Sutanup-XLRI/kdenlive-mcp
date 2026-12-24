@@ -209,6 +209,7 @@ async function editTool(a, me) {
 const onTheClock = (t) => (Number.isFinite(Number(t)) ? `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}` : t);
 
 async function lookTool(a, me) {
+  if (a.at !== undefined && !Array.isArray(a.at)) a = { ...a, at: [a.at] };
   return withKdenlive(async (c) => {
     me.point({ part: 'monitor' }, a.at?.length ? `looking at ${a.at.slice(0, 3).map(onTheClock).join(', ')}${a.at.length > 3 ? '…' : ''}` : 'looking at the window');
     await crew.calm();
