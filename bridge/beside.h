@@ -513,6 +513,10 @@ private:
         }
         const QRect k = Desk::seen(own());
         const QRect c = Desk::seen(m_claude);
+        // While a window folds or unfolds it can still have the size of its button in the taskbar.
+        if (Desk::minimized(own()) || Desk::minimized(m_claude) || qMin(k.width(), c.width()) < 250 * Desk::scale(own())) {
+            return;
+        }
         if (!same(k, m_kdenliveAt)) {
             m_kdenliveAt = k;
             follow(Desk::room(own()));
