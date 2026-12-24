@@ -14,7 +14,7 @@ Four copies of Kdenlive were used: 25.12.3 and 26.08.1 on Linux, 26.04.3 and 26.
 | Editing in general | `test/live.mjs edits`, 20 checks | 20 of 20 in all four versions, in German, and on a computer three times overloaded |
 | Pictures, titles, graphics | `test/live.mjs pictures`, 5 checks | 5 of 5 (Linux; in the Windows versions last with 1.1) |
 | Menus, panels, dialogs | `test/live.mjs window`, 9 checks | 9 of 9 (the same) |
-| The Claude window beside Kdenlive | Windows versions: a new chat window, a second one, the main one; minimize, maximize, close, drag the line between them, drag away, start again | the two stay together without a gap; the main Claude window never moved |
+| The Claude window beside Kdenlive | Windows versions: a new chat window, a second one, the main one; minimize, maximize, close, drag the line between them, drag away, start again; on 1536x864 at 100 % and on 1920x1080 at 125 % | the two stay together without a gap; the main Claude window never moved |
 | Films from a phone: upright, uneven frame rate, 10 bit | `test/live.mjs pc`, 5 checks, in all four versions | correct |
 | Names in Bengali, with `%`, `#`, `&`, quotes and spaces | the same | correct |
 | Pictures of 48 megapixels, WebP, see-through PNG | the same | correct |
@@ -26,7 +26,8 @@ Four copies of Kdenlive were used: 25.12.3 and 26.08.1 on Linux, 26.04.3 and 26.
 | Fonts by name and weight | six weights of Montserrat | correct |
 | No Internet and no Node.js | the addresses blocked, Node taken away (26.12.0) | Kdenlive opens in 7 seconds; only the chat inside Kdenlive needs Node |
 | A user name in Bengali letters | a Windows user folder with one: a new project in it, opened again, and Kdenlive started with the starter file | works |
-| An old Claude Code beside a new one | 2.1.312 and 2.1.357 | the chat inside Kdenlive takes the new one |
+| Updating from 1.1.0 | 1.1.0 opened with its chat open, closed, then 1.2.0 | the new version is loaded, also by the old shortcut file; the old chat stays closed |
+| An old Claude Code beside a new one | 2.1.312 and 2.1.357 | the chat inside Kdenlive takes the new one and offers its models (Opus 5.6, Sonnet 5.6, Fable 5.2) |
 | Kdenlive is closed, or crashes, in the middle of an edit | Alt+F4, and the program killed | the edit is finished before Kdenlive asks to save; after a crash the answer comes within half a second |
 
 ## Found and fixed on the way
@@ -40,6 +41,7 @@ Four copies of Kdenlive were used: 25.12.3 and 26.08.1 on Linux, 26.04.3 and 26.
 - Opening Kdenlive in the second in which it was still closing ended in an error. It now waits and starts it.
 - Undoing an edit of hundreds of cuts was given up after a few seconds although Kdenlive was still at it.
 - A user name in other letters than Windows' own kept the add-on from being loaded.
+- On a screen at 125 %, both windows could come back with wrong widths after they had been minimized.
 - A question of Kdenlive that stood in front of the welcome screen was not passed on.
 
 ## Known limits
