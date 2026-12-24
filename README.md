@@ -64,7 +64,7 @@ Everything you can click in Kdenlive: the bin, monitors, mixer, effects, colour 
 - An hour of speech with hundreds of pauses takes about a minute to tighten, because every pause is a real cut that you can change afterwards.
 - Kdenlive itself can freeze if a project is saved while it is still reading in new clips. Claude waits for that; if you press Ctrl+S yourself, wait until the clips have their pictures.
 - It works on the computer Kdenlive runs on, not from a phone or the website.
-- For Kdenlive 25.12 to 26.12. Tested on Linux with 25.12.3 and 26.08.1, and with the Windows versions of 26.04.3 and 26.12.0 under Wine. Not yet tested on a real Windows computer, nor with a real Claude account in the chat.
+- For Kdenlive 25.12 to 26.12. Tested on Linux with 25.12.3 and 26.08.1, and with the Windows versions of 26.04.3 and 26.12.0 under Wine, with a stand-in for Claude Desktop. Version 1.2 has not been tested on a real Windows computer yet. [`docs/tests-1.2.md`](docs/tests-1.2.md) lists what was tried, what was found and what is still open.
 
 ## How it works
 
