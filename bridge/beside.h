@@ -362,6 +362,10 @@ private:
         const auto open = Desk::windows();
         for (const Desk::Found &f : open) {
             if (!m_known.contains(f.id)) {
+                if (open.size() == 1) { // Claude has only just been opened: this is its main window
+                    m_known.insert(f.id);
+                    return;
+                }
                 // A new window is shown first and gets its place then.
                 if (f.id == m_fresh) {
                     take(f.id);
