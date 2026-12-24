@@ -1,5 +1,5 @@
 // Checks the whole chain against a real, running Kdenlive with an EMPTY, unsaved project:
-//   node test/live.mjs [edits|pictures|window] [part of a check's name]
+//   node test/live.mjs [edits|pictures|window|pc] [part of a check's name]
 // It makes its own test clips, and refuses to touch a project that has anything in it.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -285,6 +285,60 @@ if (part === 'all' || part === 'pictures') {
   });
   await check('window picture', async () => assert.ok((await good('look', { window: true })).image));
 }
+// What lies on the computers of people: films from phones, long recordings, names in any script.
+if (part === 'all' || part === 'pc') {
+  await check('films from a phone: upright, uneven frame rate, 10 bit', async () => {
+    const flat = make('flat.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=30:d=6', '-f', 'lavfi', '-i', 'sine=500:d=6', ...h264]);
+    const upright = make('PXL_20261224_upright.mp4', ['-display_rotation', '90', '-i', flat, '-c', 'copy']);
+    const uneven = make('VID-20261224-WA0007.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=720x1280:r=30:d=8', '-f', 'lavfi', '-i', 'sine=500:d=8', '-vf', "select='gt(mod(n,7),2)+lt(n,60)'", '-fps_mode', 'vfr', ...h264]);
+    const deep = make('IMG_4711.MOV', ['-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=60000/1001:d=5', '-f', 'lavfi', '-i', 'sine=500:d=5', '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le', '-tag:v', 'hvc1', '-color_primaries', 'bt2020', '-color_trc', 'arib-std-b67', '-colorspace', 'bt2020nc', '-c:a', 'aac', '-shortest']);
+    await good('edit', edit('phone', { do: 'place', file: upright, track: 'V1', at: 30 }, { do: 'place', file: uneven, track: 'V1', at: 36 }, { do: 'place', file: deep, track: 'V1', at: 44 }), /PXL_20261224_upright\.mp4 0:30–0:36/, /WA0007\.mp4 0:36–0:4[34]/, /IMG_4711\.MOV 0:44–0:49/);
+    assert.ok((await good('look', { at: [31, 38, 46] })).image);
+    await good('listen', { from: 36, to: 43 }, /dB|LUFS/);
+  });
+  await check('names in Bengali, with signs and spaces', async () => {
+    const names = ['চিত্ত বিনিময় ১ (final).mp4', '100% done #2 & more.mp4', 'it’s “mine”; a+b=c.mp4', 'ends with a dot..mp4'];
+    for (const n of names) fs.copyFileSync(two, path.join(dir, n));
+    await good('edit', edit('names', ...names.map((n, i) => ({ do: 'place', file: path.join(dir, n), track: 'V2', at: 60 + 2 * i, length: 2 }))));
+    const { text } = await good('timeline', {});
+    for (const n of names) assert.ok(text.includes(n), `${n} is not in\n${text}`);
+    const folder = path.join(dir, 'ছবি ও গান');
+    fs.mkdirSync(folder, { recursive: true });
+    const film = path.join(folder, 'ট্রেলার 50%.kdenlive');
+    fs.rmSync(film, { force: true });
+    await good('kdenlive', { do: 'save', path: film });
+    assert.ok(fs.existsSync(film));
+    await good('edit', edit('title', { do: 'title', text: 'চিত্ত বিনিময়\nChitto Binimoy', at: 70, track: 'V1', length: 3 }), /চিত্ত/);
+    assert.ok((await good('look', { at: 71 })).image);
+  });
+  await check('pictures: turned by the phone, very large, see-through', async () => {
+    const large = make('48 megapixels.jpg', ['-f', 'lavfi', '-i', 'testsrc2=s=8000x6000:d=1:r=1', '-frames:v', '1', '-q:v', '5']);
+    const clear = make('logo.png', ['-f', 'lavfi', '-i', 'color=red@0.5:s=400x200,format=rgba', '-frames:v', '1']);
+    const web = make('from the web.webp', ['-f', 'lavfi', '-i', 'testsrc2=s=1200x800:d=1:r=1', '-frames:v', '1']);
+    await good('edit', edit('pictures', { do: 'place', file: large, track: 'V1', at: 80, length: 4 }, { do: 'place', file: web, track: 'V1', at: 84, length: 3 }, { do: 'place', file: clear, track: 'V2', at: 81, length: 4 }), /48 megapixels\.jpg 1:20–1:24/, /webp 1:24–1:27/, /logo\.png 1:21–1:25/);
+    assert.ok((await good('look', { at: [82, 85] })).image);
+  });
+  await check('a recording of an hour: its pauses go in one edit', async () => {
+    const bit = make('speech bit.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=30', '-f', 'lavfi', '-i', "aevalsrc='0.4*sin(2*PI*180*t)*gt(mod(t,10),2)':d=30:s=48000", ...h264]);
+    const hour = make('an hour.mp4', ['-stream_loop', '119', '-i', bit, '-c', 'copy']);
+    await good('edit', edit('hour', { do: 'place', file: hour, track: 'V1', at: 100 }), /an hour\.mp4 1:40–1:01:4/);
+    const t = Date.now();
+    await good('edit', edit('pauses', { do: 'remove', pauses: true, from: 100, to: 3700, of: 'A1' }));
+    console.log(`     ${Date.now() - t} ms for its pauses`);
+    await good('kdenlive', { do: 'undo', count: 2 });
+  });
+  await check('a film of hundreds of clips', async () => {
+    const t = Date.now();
+    for (let i = 0; i < 4; i++) await good('edit', edit('many', ...Array.from({ length: 100 }, (_, n) => ({ do: 'place', file: two, track: 'V1', at: 200 + i * 100 + n, in: n % 10, length: 1 }))));
+    console.log(`     ${Date.now() - t} ms for 400 clips`);
+    const r = Date.now();
+    const { text } = await good('timeline', { from: 300, to: 310 });
+    console.log(`     ${Date.now() - r} ms to read, ${(await good('timeline', {})).text.length} characters for all of it`);
+    assert.ok(text.includes('b-roll.mp4'));
+    await good('edit', edit('one more', { do: 'cut', at: 300.5, track: 'V1' }));
+  });
+}
+
 if (part === 'all' || part === 'window') {
   // Everything else in the window, used by hand as the user would.
   const use = (args, ...wants) => good('window', args, ...wants);

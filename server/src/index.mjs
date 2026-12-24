@@ -26,7 +26,7 @@ import { STYLE_LIST, STYLE_NAMES } from './styles.mjs';
 import { fmt, toFrames } from './time.mjs';
 import { WINDOW, useWindow } from './window.mjs';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 const time = { type: ['number', 'string'] };
 const OPS = `Ops, in order. Times: seconds (12.5), "m:ss.cc", "h:mm:ss" or frames ("120f"). "playhead" = where the user is now. clip = id (8), "V1@12.5" (track@time), "last" (just placed) or "selected" (what the user has selected); [8, 9] for several. [x] = optional.
@@ -386,7 +386,8 @@ async function advancedTool(a) {
     if (a.do === 'actions') {
       const w = String(a.text || '').toLowerCase().split(/\s+/);
       const hits = (await c.request('actions')).filter((x) => w.every((y) => `${x.name} ${x.text}`.toLowerCase().includes(y)));
-      return hits.slice(0, 60).map((x) => `${x.name} – ${x.text}${x.enabled ? '' : ' (not available now)'}`).join('\n') || 'No such command.';
+      const ours = w.some((x) => ['new', 'open', 'save', 'undo', 'redo', 'import'].includes(x)) ? '\nA new project, open, save, undo, redo and import: kdenlive {do:"new"|"open"|"save"|"undo"|"redo"|"import"}.' : '';
+      return (hits.slice(0, 60).map((x) => `${x.name} – ${x.text}${x.enabled ? '' : ' (not available now)'}`).join('\n') || 'No such command.') + ours;
     }
     await safely(c);
     const r = await claim(c, Symbol(), () => (a.do === 'action' ? c.request('action', { name: a.name }) : c.request('call', { object: a.object, name: a.name, args: a.args || [] })));
@@ -403,6 +404,9 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   try {
     const f = HANDLERS[params.name] || refuse(`Unknown tool ${params.name}.`);
     const a = params.arguments || {};
+    const words = Object.keys(TOOLS.find((t) => t.name === params.name).inputSchema.properties);
+    const odd = Object.keys(a).filter((k) => !words.includes(k));
+    if (odd.length) refuse(`${params.name} does not know ${odd.map((k) => `"${k}"`).join(', ')}. It takes ${words.join(', ')}.`);
     me = crew.as(a.agent, params._meta?.['claudecode/toolUseId']);
     me.base = stand(a.agent);
     const r = await f(a, me);

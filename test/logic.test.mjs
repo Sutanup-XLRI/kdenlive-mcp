@@ -269,6 +269,8 @@ test('hearing: words and pauses, and the beat of music', () => {
   assert.ok(quiet < limit && limit < loud, `${quiet} < ${limit} < ${loud}`);
   assert.deepEqual(sounds(levels, limit), [[44, 312], [444, 612]], 'a gap inside a word is none, and words keep a little air');
   assert.equal(divide(loudness(Int16Array.from({ length: 3 * rate }, (_, n) => 9000 * Math.sin(n / 9)), rate)).limit, null, 'a hum that never stops has no pauses');
+  const cleaned = loudness(Int16Array.from(pcm, (x) => (Math.abs(x) > 15 ? x : 0)), rate); // no noise at all between the words
+  assert.deepEqual(sounds(cleaned, divide(cleaned).limit), [[44, 312], [444, 612]], 'pauses in a cleaned recording');
 
   // Music at 12800: a drum every half second, and a softer one in between.
   const drum = (n, every, late = 0) => Math.exp(-(((n / 12800 - late) % every) + (n / 12800 < late ? every : 0)) * 30);

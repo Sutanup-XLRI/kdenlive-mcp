@@ -87,13 +87,14 @@ export async function readTimeline(c) {
   const audio = tracks.filter((t) => t.audio);
   const all = [...video, ...audio];
   const items = all.flatMap((t) => t.items);
+  const alike = (i) => `${i.binId} ${i.start} ${i.duration}`;
+  const free = new Map();
+  for (const a of audio.flatMap((t) => t.items)) if (a.grouped) free.set(alike(a), [...(free.get(alike(a)) ?? []), a]);
   for (const v of video.flatMap((t) => t.items)) {
-    if (!v.grouped || !v.binId) continue;
-    const a = audio.flatMap((t) => t.items).find((x) => !x.partner && x.grouped && x.binId === v.binId && x.start === v.start && x.duration === v.duration);
-    if (a) {
-      v.partner = a;
-      a.partner = v;
-    }
+    const a = v.grouped && v.binId ? free.get(alike(v))?.shift() : undefined;
+    if (!a) continue;
+    v.partner = a;
+    a.partner = v;
   }
   return { tracks: all, items };
 }
