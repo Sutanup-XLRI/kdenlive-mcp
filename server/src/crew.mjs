@@ -50,7 +50,8 @@ export function join(inst) {
   });
 }
 
-export const watched = () => alive;
+/** The panel that shows it, by the name of its pipe, or nothing. */
+export const watched = () => alive && tried.pipe;
 /** Is the chat in that Kdenlive? One that was started before the extension was updated has none. */
 export async function present(inst) {
   for (let i = 0; i < 12; i++) {

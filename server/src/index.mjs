@@ -26,7 +26,7 @@ import { STYLE_LIST, STYLE_NAMES } from './styles.mjs';
 import { fmt, toFrames } from './time.mjs';
 import { WINDOW, useWindow } from './window.mjs';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 const time = { type: ['number', 'string'] };
 const OPS = `Ops, in order. Times: seconds (12.5), "m:ss.cc", "h:mm:ss" or frames ("120f"). "playhead" = where the user is now. clip = id (8), "V1@12.5" (track@time), "last" (just placed) or "selected" (what the user has selected); [8, 9] for several. [x] = optional.
@@ -280,6 +280,7 @@ async function openTool(a) {
   try {
     seen = null;
     const { info } = c;
+    if (info.ready) await crew.present(c.inst);
     if (info.start) return [startText(info), ...notes].join('\n');
     if (info.dialog) return [`Kdenlive ${info.kdenlive} is open.`, dialogText(info.dialog), ...notes].join('\n');
     const { W, H, fps, bin } = await readProject(c);
@@ -289,7 +290,6 @@ async function openTool(a) {
       `Kdenlive ${info.kdenlive} is open with ${fresh ? 'a new project' : empty ? 'an empty project' : 'the project'} ${projectName(c)}: ${form}. Claude is ${info.enabled ? 'on' : 'off (the user can switch it on with the Claude button)'}.`,
       empty && !fresh ? 'If the film needs another format, start one with kdenlive {do:"new", format} before the first clip goes in.' : '',
       ...notes,
-      OWN ? '' : await beside(c),
     ].filter(Boolean).join('\n');
   } finally {
     c.close();
@@ -386,7 +386,8 @@ async function advancedTool(a) {
     if (a.do === 'actions') {
       const w = String(a.text || '').toLowerCase().split(/\s+/);
       const hits = (await c.request('actions')).filter((x) => w.every((y) => `${x.name} ${x.text}`.toLowerCase().includes(y)));
-      return hits.slice(0, 60).map((x) => `${x.name} – ${x.text}${x.enabled ? '' : ' (not available now)'}`).join('\n') || 'No such command.';
+      const ours = w.some((x) => ['new', 'open', 'save', 'undo', 'redo', 'import'].includes(x)) ? '\nA new project, open, save, undo, redo and import: kdenlive {do:"new"|"open"|"save"|"undo"|"redo"|"import"}.' : '';
+      return (hits.slice(0, 60).map((x) => `${x.name} – ${x.text}${x.enabled ? '' : ' (not available now)'}`).join('\n') || 'No such command.') + ours;
     }
     await safely(c);
     const r = await claim(c, Symbol(), () => (a.do === 'action' ? c.request('action', { name: a.name }) : c.request('call', { object: a.object, name: a.name, args: a.args || [] })));
@@ -403,11 +404,14 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   try {
     const f = HANDLERS[params.name] || refuse(`Unknown tool ${params.name}.`);
     const a = params.arguments || {};
+    const words = Object.keys(TOOLS.find((t) => t.name === params.name).inputSchema.properties);
+    const odd = Object.keys(a).filter((k) => !words.includes(k));
+    if (odd.length) refuse(`${params.name} does not know ${odd.map((k) => `"${k}"`).join(', ')}. It takes ${words.join(', ')}.`);
     me = crew.as(a.agent, params._meta?.['claudecode/toolUseId']);
     me.base = stand(a.agent);
     const r = await f(a, me);
     me.idle(true);
-    const more = news(me.base, a.agent);
+    const more = [news(me.base, a.agent), await beside(params.name === 'kdenlive' && a.do === 'open')].filter(Boolean).join('\n');
     const content = typeof r === 'string' ? [{ type: 'text', text: r }] : r;
     return { content: more ? [...content, { type: 'text', text: more }] : content };
   } catch (e) {

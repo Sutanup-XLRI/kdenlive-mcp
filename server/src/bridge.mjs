@@ -174,7 +174,8 @@ export class Connection {
 export function dialogText(d) {
   const fields = (d.fields || []).map((f) => `${f.name}=${JSON.stringify(f.value)}${f.label ? ` (${f.label})` : ''}${f.options ? ` of ${JSON.stringify(f.options)}` : ''}`);
   return (
-    `Kdenlive is showing a dialog: "${d.title}" ${(d.text || []).join(' / ')}`.trim() +
+    `Kdenlive is showing a dialog: "${d.title.trim()}" ${(d.text || []).join(' / ')}`.trim() +
+    (d.rows?.length ? ` [list: ${d.rows.join('; ')}]` : '') +
     ` [buttons: ${(d.buttons || []).join(', ')}]` +
     (fields.length ? ` [fields: ${fields.join('; ')}]` : '') +
     '. Ask the user, or answer it with kdenlive {do:"dialog"}.'

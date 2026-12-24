@@ -2139,6 +2139,7 @@ private:
     int m_waited{0};
     QPointer<QMainWindow> m_window;
     QPointer<QDockWidget> m_dock;
+    QPointer<QAction> m_inside; // shows and hides it
     QPointer<Crew> m_crew;
     QPointer<Beside> m_beside;
     QPointer<QToolButton> m_button;
@@ -2168,7 +2169,7 @@ private:
             QObject::connect(a, &QAction::triggered, m_beside, [this, f]() { m_beside->take(f.id); });
         }
         menu->addSeparator();
-        menu->addAction(m_dock->toggleViewAction());
+        menu->addAction(m_inside);
     }
 
     void hint()
@@ -2240,12 +2241,17 @@ private:
         // Claude must stop with Kdenlive, before the widgets are taken apart.
         QObject::connect(qApp, &QCoreApplication::aboutToQuit, m_dock, [this]() { delete m_dock->widget(); });
 
-        QAction *show = m_dock->toggleViewAction();
-        show->setText(Desk::can ? s("Chat inside Kdenlive") : s("Claude chat"));
-        show->setToolTip(s("Show or hide the chat of this add-on"));
-        QObject::connect(show, &QAction::triggered, panel, [this, panel](bool on) {
+        // The dock's own action takes the dock's title for its text; this one says what it is.
+        m_inside = new QAction(Desk::can ? s("Chat inside Kdenlive") : s("Claude chat"), m_dock);
+        m_inside->setToolTip(s("Show or hide the chat of this add-on"));
+        m_inside->setCheckable(true);
+        m_inside->setChecked(m_beside->inside());
+        QObject::connect(m_dock->toggleViewAction(), &QAction::toggled, m_inside, &QAction::setChecked);
+        QObject::connect(m_inside, &QAction::triggered, panel, [this, panel](bool on) {
             m_beside->inside(on);
+            m_dock->setVisible(on);
             if (on) {
+                m_dock->raise();
                 panel->focusInput();
             }
         });
@@ -2264,7 +2270,7 @@ private:
                     t->setPopupMode(QToolButton::InstantPopup);
                     m_button = t;
                 } else {
-                    t->setDefaultAction(show);
+                    t->setDefaultAction(m_inside);
                 }
                 t->setToolButtonStyle(Qt::ToolButtonTextOnly);
                 t->setAutoRaise(true);

@@ -48,11 +48,14 @@ static quint32 owner(quintptr id)
 static bool isClaude(HWND h)
 {
     wchar_t text[1024];
-    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) || !GetClassNameW(h, text, 1024) || wcscmp(text, L"Chrome_WidgetWin_1") != 0) {
+    if (!IsWindowVisible(h) || !GetClassNameW(h, text, 1024) || wcscmp(text, L"Chrome_WidgetWin_1") != 0) {
         return false;
     }
-    // Its small helpers, such as the quick entry, float above everything or have a fixed size.
-    if (!(GetWindowLongPtrW(h, GWL_STYLE) & WS_THICKFRAME) || (GetWindowLongPtrW(h, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST))) {
+    // Its small helpers, such as the quick entry, menus and tips, are low or cannot be resized.
+    RECT r{};
+    const int least = MulDiv(250, int(qMax(96u, GetDpiForWindow(h))), 96);
+    if (!(GetWindowLongPtrW(h, GWL_STYLE) & WS_THICKFRAME) || (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)
+        || (!IsIconic(h) && GetWindowRect(h, &r) && (r.right - r.left < least || r.bottom - r.top < least))) {
         return false;
     }
     DWORD elsewhere = 0; // on another desktop

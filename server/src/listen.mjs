@@ -42,7 +42,9 @@ export function divide(levels) {
   if (all.length < STEP / 2) return null;
   const at = (p) => all[Math.floor(p * (all.length - 1))];
   const [quiet, loud] = [at(0.05), at(0.95)];
-  return { quiet, loud, limit: loud - quiet < 12 ? null : Math.max(quiet + 6, loud - 26) };
+  // Cleaned recordings have no noise at all between the words.
+  const cleaned = levels.length - all.length > 0.03 * levels.length;
+  return { quiet, loud, limit: loud - quiet >= 12 ? Math.max(quiet + 6, loud - 26) : cleaned ? loud - 26 : null };
 }
 
 /** Where there is sound, as [from, to] in steps: words with a little air around them. */

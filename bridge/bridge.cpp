@@ -19,6 +19,7 @@
 
 #include <QAbstractButton>
 #include <QAbstractItemModel>
+#include <QAbstractItemView>
 #include <QAbstractProxyModel>
 #include <QAction>
 #include <QApplication>
@@ -36,6 +37,7 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QGenericPlugin>
+#include <QHeaderView>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -642,8 +644,30 @@ static QJsonObject describeDialog(QWidget *w)
     for (QPushButton *b : pbs) {
         if (b->isVisible() && !b->text().isEmpty()) {
             QString t = b->text();
-            buttons.append(t.remove(QLatin1Char('&')));
+            buttons.append(t.remove(QLatin1Char('&')) + (b->isEnabled() ? QString() : QStringLiteral(" (off for now)")));
         }
+    }
+    // Lists, such as the files that are missing.
+    QJsonArray rows;
+    const auto views = w->findChildren<QAbstractItemView *>();
+    for (QAbstractItemView *v : views) {
+        if (!v->isVisible() || !v->model() || qobject_cast<QHeaderView *>(v)) {
+            continue;
+        }
+        std::function<void(const QModelIndex &)> list = [&](const QModelIndex &under) {
+            for (int r = 0; r < v->model()->rowCount(under) && rows.size() < 25; ++r) {
+                QStringList cells;
+                for (int c = 0; c < qMin(v->model()->columnCount(under), 8); ++c) {
+                    cells << v->model()->index(r, c, under).data().toString().simplified();
+                }
+                cells.removeAll(QString());
+                if (!cells.isEmpty()) {
+                    rows.append(cells.join(QStringLiteral(" | ")));
+                }
+                list(v->model()->index(r, 0, under));
+            }
+        };
+        list({});
     }
     QJsonArray fields;
     const auto children = w->findChildren<QWidget *>();
@@ -666,6 +690,9 @@ static QJsonObject describeDialog(QWidget *w)
         fields.append(f);
     }
     o.insert(QStringLiteral("text"), text);
+    if (!rows.isEmpty()) {
+        o.insert(QStringLiteral("rows"), rows);
+    }
     o.insert(QStringLiteral("fields"), fields);
     o.insert(QStringLiteral("buttons"), buttons);
     return o;
@@ -1721,7 +1748,10 @@ private:
             auto *box = qobject_cast<QDialogButtonBox *>(b->parentWidget());
             const bool hit = button == QLatin1String("@ok") ? box && box->buttonRole(b) == QDialogButtonBox::AcceptRole
                                                             : t.compare(button, Qt::CaseInsensitive) == 0;
-            if (hit && b->isVisible() && b->isEnabled()) {
+            if (hit && b->isVisible()) {
+                if (!b->isEnabled()) {
+                    fail(QStringLiteral("button_off"), QStringLiteral("'%1' cannot be pressed yet; something else in the dialog has to be settled first.").arg(t));
+                }
                 QTimer::singleShot(0, b, [b]() { b->click(); });
                 return true;
             }

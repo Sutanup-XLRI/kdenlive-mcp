@@ -227,13 +227,33 @@ export class Editor {
   }
 
   async clear(tracks, from, to) {
-    await this.cutAt(from, tracks);
-    await this.cutAt(to, tracks);
+    // The far cut first: what stands left of a cut keeps its number, so Kdenlive need not be asked in between.
+    const cut = [];
+    for (const f of [to, from]) {
+      const there = this.tl.tracks.filter((t) => !t.locked && tracks.some((x) => x.id === t.id)).flatMap((t) => t.items).filter((i) => i.start < f && f < i.end);
+      for (const i of there) {
+        if (there.some((x) => x.partner === i && cut.some((c) => c.i === x && c.f === f))) continue; // its picture took it along
+        await this.call('timeline', 'requestClipCut', i.id, f);
+        cut.push({ i, f });
+      }
+    }
+    if (cut.length) await this.read();
+    const right = (i, f) => this.tl.tracks.find((t) => t.id === i.track).items.find((x) => x.start === f);
+    for (const { i, f } of cut) if (!right(i, f)) refuse(`Kdenlive would not cut ${i.name} at ${this.show(f)}.`);
+    for (const { i, f } of cut.reverse()) for (const x of [i, i.partner]) if (x) this.split.push({ id: x.id, right: right(x, f)?.id ?? x.id });
     for (;;) {
-      const i = this.tl.tracks.filter((t) => !t.locked && tracks.some((x) => x.id === t.id)).flatMap((t) => t.items).find((x) => x.start >= from && x.end <= to);
+      const all = this.tl.tracks.filter((t) => !t.locked && tracks.some((x) => x.id === t.id)).flatMap((t) => t.items).filter((x) => x.start >= from && x.end <= to);
+      const [i] = all;
       if (!i) return;
       if (!(await this.call('model', 'requestItemDeletion', i.id, true))) refuse(`Kdenlive would not delete ${i.name}.`);
-      await this.read();
+      if (all.some((x) => x !== i && x !== i.partner)) {
+        await this.read();
+        continue;
+      }
+      const left = (x) => x !== i && x !== i.partner;
+      for (const t of this.tl.tracks) t.items = t.items.filter(left);
+      this.tl.items = this.tl.items.filter(left);
+      return;
     }
   }
 
@@ -812,11 +832,45 @@ export function scene(ed, o) {
   }
 }
 
+// The words each op knows. One it does not know is not passed over: the edit would look done and not be.
+const WORDS = {
+  place: 'clip file track at in out length only room animate',
+  title: 'text at length track room animate position size font weight bold italic spacing color align box outline outline_color shadow typewriter in out zoom keys',
+  cut: 'at track clip',
+  trim: 'clip start end ripple',
+  move: 'clip at by track',
+  slip: 'clip by',
+  delete: 'clip ripple',
+  remove: 'from to ranges pauses of leave keep close',
+  gap: 'at length track',
+  speed: 'clip percent keep_pitch',
+  enable: 'clip on',
+  fade: 'clip in out only',
+  crossfade: 'clip length side',
+  animate: 'clip in out duration out_duration ease out_ease zoom keys',
+  transform: 'clip scale x y rotate opacity',
+  effect: 'clip track id set remove on',
+  match: 'clip track like strength',
+  volume: 'clip db',
+  duck: 'clip track under db fade',
+  marker: 'at text category delete',
+  track: 'track name lock off',
+  add_track: 'kind name above below',
+};
+function known(ops) {
+  ops.forEach((o, n) => {
+    const words = WORDS[o.do].split(' ');
+    const odd = Object.keys(o).filter((k) => k !== 'do' && o[k] !== undefined && !words.includes(k === 'clips' ? 'clip' : k));
+    if (odd.length) refuse(`${ops.length > 1 ? `Op ${n + 1} (${o.do})` : o.do} does not know ${odd.map((k) => `"${k}"`).join(', ')}. It takes ${words.filter((k) => o.do !== 'title' || !['in', 'out', 'zoom', 'keys'].includes(k)).join(', ')}. The timeline is unchanged.`);
+  });
+}
+
 /** Run a list of edits as one undo step. All of them happen, or none. */
 export async function edit(c, { ops, label, agent, quick }, me = crew.as(agent)) {
   if (!Array.isArray(ops) || !ops.length) refuse('edit needs a list of ops.');
   const bad = ops.find((o) => !(o?.do in OPS) && o?.do !== 'title' && o?.do !== 'add_track');
-  if (bad) refuse(`Unknown op "${bad.do}". Ops: ${[...Object.keys(OPS), 'title', 'add_track'].join(', ')}.`);
+  if (bad) refuse(`Unknown op "${bad?.do}". Ops: ${[...Object.keys(OPS), 'title', 'add_track'].join(', ')}.`);
+  known(ops);
   const ed = await Editor.on(c);
   Object.assign(ed, { base: me.base ?? stand(agent), who: agent });
   if (crew.watched()) {

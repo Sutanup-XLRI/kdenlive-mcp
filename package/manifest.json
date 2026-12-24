@@ -2,13 +2,22 @@
   "manifest_version": "0.3",
   "name": "kdenlive",
   "display_name": "Kdenlive",
-  "version": "1.1.0",
-  "description": "Claude inside the Kdenlive window you have open: a chat beside the timeline, and helpers that edit live while you watch.",
-  "long_description": "The Claude chat sits at the right side of Kdenlive and works like the one in Claude Desktop, with your connectors and plugins. Claude and its helpers edit the open project while you keep working in it. Each has a mouse pointer of its own, changes appear at once, and each one is a single step in Kdenlive's undo history. A button in Kdenlive's toolbar switches Claude off and on.\n\nCuts, trims, moves, fades, cross-fades, speed, volume, effects, titles and keyframe animation use Kdenlive's own tools, so you can adjust all of it by hand. Pauses in speech, the beat of music and the colours of clips are measured on your computer. Motion graphics that Kdenlive cannot draw are made as clips with transparency.\n\nThe first time, ask Claude in the Code tab to open Kdenlive. It puts a \"Kdenlive + Claude\" shortcut on your desktop; start Kdenlive from there from then on. If the computer has no Node.js, a copy is fetched once for the chat in Kdenlive.",
-  "author": { "name": "Sutanup-XLRI", "url": "https://github.com/Sutanup-XLRI/kdenlive-mcp" },
+  "version": "1.2.0",
+  "description": "Claude inside the Kdenlive window you have open: your Claude chat beside it, and helpers that edit live while you watch.",
+  "long_description": "Ask Claude in a chat in the Code tab to open Kdenlive, and give that chat a window of its own: hold Ctrl and click it in the list. Kdenlive puts that window at its side and keeps the two together, while your main Claude window stays free. Claude and its helpers edit the open project while you keep working in it. Each has a mouse pointer of its own, changes appear at once, and each one is a single step in Kdenlive's undo history. A button in Kdenlive's toolbar switches Claude off and on.\n\nCuts, trims, moves, fades, cross-fades, speed, volume, effects, titles and keyframe animation use Kdenlive's own tools, so you can adjust all of it by hand. Pauses in speech, the beat of music and the colours of clips are measured on your computer. Motion graphics that Kdenlive cannot draw are made as clips with transparency.\n\nThe first time, Claude puts a \"Kdenlive + Claude\" shortcut on your desktop; start Kdenlive from there from then on. The add-on also has a small chat of its own inside Kdenlive, which runs the Claude Code on your computer.",
+  "author": {
+    "name": "Sutanup-XLRI",
+    "url": "https://github.com/Sutanup-XLRI/kdenlive-mcp"
+  },
   "license": "GPL-3.0-or-later",
   "icon": "icon.png",
-  "keywords": ["kdenlive", "video", "editing", "motion graphics", "timeline"],
+  "keywords": [
+    "kdenlive",
+    "video",
+    "editing",
+    "motion graphics",
+    "timeline"
+  ],
   "server": {
     "type": "node",
     "entry_point": "server/index.js",
@@ -17,18 +26,44 @@
       "args": [
         "${__dirname}/server/index.js"
       ],
-      "env": { "KDENLIVE_PATH": "${user_config.kdenlive_path}" }
+      "env": {
+        "KDENLIVE_PATH": "${user_config.kdenlive_path}"
+      }
     }
   },
   "tools": [
-    { "name": "timeline", "description": "Read the timeline, the playhead, the selected clips, markers and the bin" },
-    { "name": "edit", "description": "Change the timeline live, as one undo step" },
-    { "name": "look", "description": "See the finished picture at chosen times, or the Kdenlive window" },
-    { "name": "listen", "description": "Measure loudness, pauses and the beat of the sound on the timeline" },
-    { "name": "graphic", "description": "Make a motion graphic with transparency and place it" },
-    { "name": "kdenlive", "description": "Open, save, go to a time, undo, find effects, import, render a section" },
-    { "name": "window", "description": "Use any part of Kdenlive's window: mixer, effects, subtitles, settings, dialogs" },
-    { "name": "advanced", "description": "Reach Kdenlive functions the other tools do not cover" }
+    {
+      "name": "timeline",
+      "description": "Read the timeline, the playhead, the selected clips, markers and the bin"
+    },
+    {
+      "name": "edit",
+      "description": "Change the timeline live, as one undo step"
+    },
+    {
+      "name": "look",
+      "description": "See the finished picture at chosen times, or the Kdenlive window"
+    },
+    {
+      "name": "listen",
+      "description": "Measure loudness, pauses and the beat of the sound on the timeline"
+    },
+    {
+      "name": "graphic",
+      "description": "Make a motion graphic with transparency and place it"
+    },
+    {
+      "name": "kdenlive",
+      "description": "Open, save, go to a time, undo, find effects, import, render a section"
+    },
+    {
+      "name": "window",
+      "description": "Use any part of Kdenlive's window: mixer, effects, subtitles, settings, dialogs"
+    },
+    {
+      "name": "advanced",
+      "description": "Reach Kdenlive functions the other tools do not cover"
+    }
   ],
   "user_config": {
     "kdenlive_path": {
@@ -38,5 +73,13 @@
       "required": false
     }
   },
-  "compatibility": { "platforms": ["win32", "linux"], "runtimes": { "node": ">=18.0.0" } }
+  "compatibility": {
+    "platforms": [
+      "win32",
+      "linux"
+    ],
+    "runtimes": {
+      "node": ">=18.0.0"
+    }
+  }
 }

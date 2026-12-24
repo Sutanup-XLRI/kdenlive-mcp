@@ -1,12 +1,15 @@
 // The user's own Claude window beside Kdenlive. Claude Desktop can show a chat in a window of its own, and
 // the part inside Kdenlive (bridge/beside.h) puts that window next to it and keeps the two together.
-import { ask, present } from './crew.mjs';
+import { OWN } from './bridge.mjs';
+import { ask, watched } from './crew.mjs';
 
-/** What to say about it to the Claude that opened Kdenlive. */
-export async function beside(c) {
-  if (process.platform !== 'win32' || !(await present(c.inst))) return '';
+let told = null; // the Kdenlive for which this chat has heard it
+
+/** What the Claude that works in Kdenlive should know about it: once, and again when it opens Kdenlive. */
+export async function beside(again) {
+  if (OWN || process.platform !== 'win32' || !watched() || (told === watched() && !again)) return '';
+  told = watched();
   const at = await ask({ do: 'beside' }, 2000);
-  if (at?.state === 'there') return `The Claude window "${at.title}" stands beside Kdenlive.`;
   if (at?.state !== 'waiting') return '';
   return [
     'This chat belongs beside Kdenlive, in a window of its own, so that the user keeps their main Claude window for other chats. Kdenlive waits for that window and puts it at its side.',
